@@ -16,8 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Pull verifier image
-        run: docker pull projectnumina/kimina-lean-server:2.0.0
+      - name: Pull verifier image (our ghcr rebuild — no stale fallback)
+        run: docker pull ghcr.io/pompon0bot/lean-harness/verifier:latest
 
       - name: Start verifier
         run: |

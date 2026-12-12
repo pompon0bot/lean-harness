@@ -9,8 +9,8 @@
 # Images:
 #   verifier: ghcr.io/pompon0bot/lean-harness/verifier — OUR rebuild of
 #             kimina-lean-server with upstream repl (deploy/verifier/ +
-#             verifier-build.yml, manual trigger). Fallback:
-#             projectnumina/kimina-lean-server:2.0.0 (stale, fork-based).
+#             verifier-build.yml, manual trigger). No fallback: the stale
+#             upstream prebuilt image (fork-based, Jul 2025) is NOT supported.
 #   harness:  ghcr.io/pompon0bot/lean-harness/harness (built by CI, pushed)
 
 name: lean-harness
