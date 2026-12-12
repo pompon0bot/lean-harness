@@ -10,6 +10,7 @@ go_binary(
     static = "on",
     deps = [
         "//internal/agent",
+        "//internal/leanrepl",
         "//internal/fakes",
         "//internal/llm",
         "//internal/minif2f",

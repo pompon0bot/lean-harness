@@ -1,0 +1,9 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "leanrepl",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    importpath = "github.com/pompon0bot/lean-harness/internal/leanrepl",
+    visibility = ["//visibility:public"],
+    deps = ["//internal/verifier"],
+)

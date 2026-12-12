@@ -27,6 +27,18 @@ mathlib4:            https://github.com/leanprover-community/mathlib4
                      tag v4.26.0, commit 2df2f0150c275ad53cb3c90f7c98ec15a56a1a67
                      oleans via `lake exe cache get` (7727 files, ~6.4GB workspace)
 
+## In-process Lean REPL backend (Go, 2026-12-12)
+leanrepl:          internal/leanrepl — Go port of kimina's REPL management
+                     (repl.py + manager.py), spawns the repl binary directly,
+                     stdio JSON protocol, REPL pool, RLIMIT_AS memory cap.
+                     NO Python, NO HTTP layer. Selected via
+                     -verifier-backend=inprocess (http = kimina, still default).
+                     CORRECTNESS GATE: cmd/difftest runs identical snippets
+                     through both backends and asserts verdict agreement.
+                     Result 2026-12-12: 11/11 AGREE (proved/lean_error/sorry
+                     paths + 3 miniF2F theorems) vs live kimina @ 127.0.0.1:8010.
+                     Memory cap default 12G (8G kills Mathlib import — see gotchas).
+
 ## Experiment result: upstream repl vs FrederickPu fork
 - Upstream repl v4.26.0 WORKS with kimina-lean-server @ fb2393d. Fork NOT needed.
 - Gotchas found (config, not code):
