@@ -31,13 +31,45 @@ import (
 // (An earlier design had a "tactic" kind; removed 2026-12-12 because it came
 // from a generic agent pattern, not from any prover's training.)
 type Action struct {
-	// Kind: "whole_proof" | "give_up"
+	// Kind: "whole_proof" | "give_up" | "tool"
 	Kind string `json:"kind"`
 	// Code is an optional complete proof the planner proposes (used directly
 	// when present); normally empty and the executor generates the proof.
 	Code string `json:"code,omitempty"`
 	// Reason is the planner's rationale (logged, fed back as context).
 	Reason string `json:"reason,omitempty"`
+	// Tool is set when Kind == "tool": which direct-Lean tool to run. The
+	// harness fulfills it via the REPL; the executor is never consulted.
+	Tool Tool `json:"tool,omitempty"`
+}
+
+// Tool is a Lean-native action the harness fulfills DIRECTLY by talking to
+// the REPL — no proof model involved. These are the "direct Lean interactions"
+// dedicated prover models use (their toolbox is fulfilled by Lean's own
+// suggest tactics / environment, not by a model). Adding them never asks the
+// executor (Goedel) to do work it wasn't trained for.
+//
+// Verified against the live REPL 2026-12-12: each runs a Lean suggest tactic
+// and Lean replies with an info message "Try this:\n  [apply] <tactic>".
+type Tool string
+
+const (
+	ToolExact  Tool = "exact"  // Lean `exact?` — finds an exact proof term
+	ToolApply  Tool = "apply"  // Lean `apply?` — finds a matching lemma
+	ToolSimp   Tool = "simp"   // Lean `simp?`  — finds a simp lemma set
+	ToolHint   Tool = "hint"   // Lean `hint`   — general suggestion engine
+	ToolBrowse Tool = "browse" // Lean `apply?`/`exact?` on the raw goal (alias used by some agents)
+)
+
+// ValidTools lists the supported direct-Lean tools.
+func ValidTools() []Tool { return []Tool{ToolExact, ToolApply, ToolSimp, ToolHint} }
+
+// Suggestion is one candidate Lean returned for a tool action.
+type Suggestion struct {
+	Method     string // "exact" | "apply" | "simp" | "hint"
+	Tactic     string // the suggested tactic line, e.g. "exact rfl"
+	Raw        string // Lean's full info message
+	ClosesGoal bool   // true when applying it should close the goal (exact?)
 }
 
 // State is one node in the proof search: the theorem plus the proof script
@@ -115,10 +147,19 @@ type Outcome struct {
 	Attempts  []string
 }
 
+// Tools is the direct-Lean interaction seam: it runs a Lean suggest tool
+// (exact?/apply?/simp?/hint) against the current proof state and returns the
+// candidate tactics Lean proposes. Implemented by internal/leanrepl's Tool
+// backend. Optional on Loop: when nil, tool actions are reported as unsupported.
+type Tools interface {
+	RunTool(ctx context.Context, header, proofSoFar, goal, tool string, timeoutSec float64) ([]Suggestion, error)
+}
+
 // Loop is the agentic search engine.
 type Loop struct {
 	Verifier Verifier
 	Policy   Policy
+	Tools    Tools // optional direct-Lean toolbox (nil disables tool actions)
 	Config   Config
 
 	mu     sync.Mutex
@@ -181,6 +222,28 @@ func (l *Loop) Prove(ctx context.Context, th Theorem) Outcome {
 			}
 			if action.Kind == "give_up" {
 				l.trace(th.ID, TraceEntry{Step: step, Action: action, Verdict: "give_up", At: time.Now()})
+				continue
+			}
+
+			// Direct-Lean tool action: fulfilled by the REPL, NOT by the
+			// executor. The suggestions are fed back to the planner as context
+			// so it can decide the next move (e.g. ask the executor for a proof
+			// that uses the suggested lemma). The state stays live.
+			if action.Kind == "tool" {
+				if l.Tools == nil {
+					l.trace(th.ID, TraceEntry{Step: step, Action: action, Verdict: "tool_unsupported", At: time.Now()})
+					continue
+				}
+				proofSoFar := strings.Join(st.Script, "\n")
+				sugs, err := l.Tools.RunTool(ctx, th.Header, proofSoFar, st.Goals, string(action.Tool), l.Config.StepTimeoutSec)
+				if err != nil {
+					l.trace(th.ID, TraceEntry{Step: step, Action: action, Verdict: "tool_error: " + err.Error(), At: time.Now()})
+					continue
+				}
+				l.trace(th.ID, TraceEntry{Step: step, Action: action, Verdict: "tool:" + string(action.Tool), Goals: formatSuggestions(sugs), At: time.Now()})
+				history = append(history, fmt.Sprintf("step %d tool %s suggestions: %s", step, action.Tool, formatSuggestions(sugs)))
+				// Keep the state live so the planner can act on the suggestions.
+				successors = append(successors, st)
 				continue
 			}
 
@@ -305,10 +368,11 @@ type ModelPolicy struct {
 }
 
 const plannerSystemPrompt = `You are a Lean 4 theorem-proving strategist. You are given a theorem and the current proof state. A separate prover model generates complete proofs; your job is to decide what to do next, NOT to write tactics. Choose one action by responding with ONLY a JSON object:
-{"kind": "whole_proof"|"give_up", "code": "<optional complete proof>", "reason": "<why>"}
+{"kind": "whole_proof"|"tool"|"give_up", "code": "<optional complete proof>", "tool": "<exact|apply|simp|hint>", "reason": "<why>"}
 - "whole_proof": request a complete proof attempt for this theorem. Leave "code" empty to have the prover generate it, or supply a complete proof you are confident closes the goal.
+- "tool": ask Lean itself for a hint. Set "tool" to one of: "exact" (find an exact proof term), "apply" (find a matching lemma), "simp" (find a simp lemma set), "hint" (general suggestion). Lean's reply appears in the proof state next turn as candidate tactics — use it to guide the next whole_proof request. Do NOT use "tool" to write the proof yourself.
 - "give_up": no code; use when the goal is intractable within budget.
-The proof state shows the current goals and any errors from prior attempts. Respond with JSON only.`
+The proof state shows the current goals, any errors from prior attempts, and any Lean tool suggestions. Respond with JSON only.`
 
 const executorSystemPrompt = `You are a Lean 4 proof executor. Given a theorem, produce a complete Lean 4 tactic proof. Output ONLY the Lean code, no markdown, no explanation.`
 
@@ -386,7 +450,7 @@ func (p *ModelPolicy) Plan(ctx context.Context, th Theorem, st *State, history [
 		sb.WriteString(strings.Join(st.Script, "\n"))
 	}
 	if len(history) > 0 {
-		sb.WriteString("\n\nRecent failures:\n")
+		sb.WriteString("\n\nRecent events (failures and Lean tool suggestions):\n")
 		for _, h := range history {
 			sb.WriteString("- ")
 			sb.WriteString(h)
@@ -523,13 +587,39 @@ func parseAction(raw string) (Action, error) {
 	}
 	switch a.Kind {
 	case "whole_proof", "give_up":
+	case "tool":
+		if !validTool(a.Tool) {
+			return Action{}, fmt.Errorf("tool action has invalid tool %q (valid: exact, apply, simp, hint)", a.Tool)
+		}
 	default:
-		return Action{}, fmt.Errorf("unknown action kind %q (valid: whole_proof, give_up)", a.Kind)
+		return Action{}, fmt.Errorf("unknown action kind %q (valid: whole_proof, give_up, tool)", a.Kind)
 	}
 	// whole_proof with empty Code is valid and expected: it means "request a
 	// proof from the executor" (Goedel generates it). Code is only populated
 	// when the planner itself proposes a complete proof.
 	return a, nil
+}
+
+// validTool reports whether t is a supported direct-Lean tool.
+func validTool(t Tool) bool {
+	for _, v := range ValidTools() {
+		if v == t {
+			return true
+		}
+	}
+	return false
+}
+
+// formatSuggestions renders Lean's tool suggestions for the planner/history.
+func formatSuggestions(sugs []Suggestion) string {
+	if len(sugs) == 0 {
+		return "(no suggestions)"
+	}
+	var parts []string
+	for _, s := range sugs {
+		parts = append(parts, fmt.Sprintf("[%s] %s", s.Method, s.Tactic))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func truncate(s string, n int) string {

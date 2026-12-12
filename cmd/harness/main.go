@@ -120,6 +120,9 @@ func main() {
 		StepTimeoutSec: 120,
 		TheoremTimeout: 30 * time.Minute,
 	})
+	// Direct-Lean toolbox: the planner may ask Lean (exact?/apply?/simp?/hint)
+	// for candidate tactics. Fulfilled by the same REPL pool, no executor.
+	loop.Tools = leanrepl.NewToolBackend(pool)
 
 	// --- run ---------------------------------------------------------------
 	os.MkdirAll(*outDir, 0o755)

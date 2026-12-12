@@ -34,6 +34,21 @@ leanrepl:          internal/leanrepl — spawns the repl binary directly
                      reference Lean server (kimina-lean-server @ fb2393d,
                      since removed from this repo); verdicts agreed 11/11.
 
+## Direct-Lean toolbox (2026-12-12)
+tools:             internal/leanrepl/tool.go — direct Lean interactions
+                     (exact?/apply?/simp?/hint) fulfilled by the REPL, NO proof
+                     model involved. This is the "direct Lean interaction" layer
+                     dedicated prover models use; adding it never asks the
+                     executor (Goedel) to do work it wasn't trained for.
+                     agent.Tools seam; leanrepl.ToolBackend implements it;
+                     planner may emit {"kind":"tool","tool":"exact|apply|simp|hint"}.
+                     Verified live 2026-12-12: Lean replies with info messages
+                     "Try this:\n  [apply] <tactic>"; ParseSuggestions extracts them.
+                     ClosesGoal is driven by the tactic text ("exact "), not the
+                     bracket label (Lean sometimes labels exact-suggestions "[apply]").
+                     Tests: parser pinned to live message shapes; loop tool path
+                     via fakes.FakeTools (no toolchain needed).
+
 ## Experiment result: upstream repl vs FrederickPu fork
 - Upstream repl v4.26.0 WORKS with the reference server. Fork NOT needed.
 - Gotchas found (config, not code) — still apply to leanrepl:
