@@ -73,7 +73,7 @@ func main() {
 		}
 		for _, t := range loaded {
 			if t.File == *theoremFile {
-				theorems = append(theorems, agent.Theorem{ID: t.ID, Statement: t.Statement, Header: t.Header, SourcePath: t.File})
+				theorems = append(theorems, agent.Theorem{ID: t.ID, Statement: t.Statement, StatementWithSorry: t.StatementWithSorry, Header: t.Header, SourcePath: t.File})
 			}
 		}
 	} else {
@@ -83,7 +83,7 @@ func main() {
 		}
 		theorems = make([]agent.Theorem, 0, len(loaded))
 		for _, t := range loaded {
-			theorems = append(theorems, agent.Theorem{ID: t.ID, Statement: t.Statement, Header: t.Header, SourcePath: t.File})
+			theorems = append(theorems, agent.Theorem{ID: t.ID, Statement: t.Statement, StatementWithSorry: t.StatementWithSorry, Header: t.Header, SourcePath: t.File})
 		}
 	}
 	if *maxTheorems > 0 && len(theorems) > *maxTheorems {

@@ -41,6 +41,11 @@ type State struct {
 	Goals      string // current goal state (from infotree or sorry)
 	Depth      int
 	Score      float64 // planner-assigned promise estimate, higher = better
+
+	// Goedel-native execution support:
+	StatementWithSorry string // theorem statement in ":= by sorry" training form
+	LastOutput         string // executor's raw last output (for correction turns)
+	CorrectionRound    int    // 0 = initial generation; increments per correction
 }
 
 // Theorem is one problem from the benchmark.
@@ -49,6 +54,10 @@ type Theorem struct {
 	Statement  string // e.g. "theorem add_comm ..." with the full signature
 	Header     string // imports the proof needs (e.g. "import Mathlib")
 	SourcePath string
+	// StatementWithSorry is the statement in the executor's trained form
+	// (Goedel-Prover-V2 expects ":= by sorry" kept on the statement). Empty
+	// means "derive from Statement".
+	StatementWithSorry string
 }
 
 // Policy is the seam: everything model-specific or strategy-specific hangs
@@ -132,7 +141,7 @@ func (l *Loop) Prove(ctx context.Context, th Theorem) Outcome {
 
 	// The root state's script starts with the theorem statement itself, so
 	// the code sent to the verifier is "import ...\ntheorem ... :=\n<proof>".
-	root := &State{ID: 1, Script: []string{th.Statement}, Goals: th.Statement}
+	root := &State{ID: 1, Script: []string{th.Statement}, Goals: th.Statement, StatementWithSorry: th.StatementWithSorry}
 	live := []*State{root}
 	outcome := Outcome{TheoremID: th.ID}
 	var history []string
@@ -205,11 +214,14 @@ func (l *Loop) Prove(ctx context.Context, th Theorem) Outcome {
 				entry.Goals = resp.Goals()
 				l.trace(th.ID, entry)
 				successors = append(successors, &State{
-					ID:         len(successors) + 1,
-					Script:     script,
-					LastResult: resp,
-					Goals:      resp.Goals(),
-					Depth:      st.Depth + 1,
+					ID:                 len(successors) + 1,
+					Script:             script,
+					LastResult:         resp,
+					Goals:              resp.Goals(),
+					Depth:              st.Depth + 1,
+					StatementWithSorry: st.StatementWithSorry,
+					LastOutput:         lean,
+					CorrectionRound:    st.CorrectionRound + 1,
 				})
 			}
 		}
@@ -279,6 +291,62 @@ The proof state shows the current goals. Build on them. Respond with JSON only.`
 
 const executorSystemPrompt = `You are a Lean 4 proof executor. Given a theorem, the proof so far, and the planner's chosen action, produce the Lean 4 code for the action. For "whole_proof" produce a complete tactic proof; for "tactic" produce exactly one tactic line. Output ONLY the Lean code, no markdown, no explanation.`
 
+// GoedelExecutor renders prompts in the EXACT format Goedel-Prover-V2 was
+// trained on (verified against Goedel-LM/Goedel-Prover-V2 src/utils.py +
+// README, 2026-12-12). Using an out-of-distribution template would silently
+// cost benchmark accuracy. Two trained modes:
+//
+//  1. Initial proof generation (DeepSeekCoTHandler.prover_inference):
+//     statement keeps its ":= by sorry" tail, wrapped in the "Complete the
+//     following Lean 4 code" prompt with the proof-plan instruction.
+//
+//  2. Self-correction (generate_correction_prompt): the prior conversation
+//     (incl. the failed assistant attempt) plus the exact feedback turn
+//     "The proof (Round N) is not correct. Following is the compilation error
+//     message, where we use <error></error> to signal the position of the
+//     error." — Goedel's headline verifier-guided self-correction training.
+const goedelProofPlanSuffix = `
+Before producing the Lean 4 code to formally prove the given theorem, provide a detailed proof plan outlining the main proof steps and strategies.
+The plan should highlight key ideas, intermediate lemmas, and proof structures that will guide the construction of the final formal proof.`
+
+// GoedelInitialPrompt renders the trained initial-generation prompt. The
+// statement must end at ":= by sorry" (Goedel's training form).
+func GoedelInitialPrompt(statementWithSorry string) string {
+	return "Complete the following Lean 4 code:\n\n```lean4\n" + statementWithSorry + "```\n" + goedelProofPlanSuffix
+}
+
+// GoedelCorrectionPrompt renders the trained self-correction feedback turn.
+// round is the 1-based correction round number Goedel uses in training.
+func GoedelCorrectionPrompt(round int, errMsg string) string {
+	return fmt.Sprintf("The proof (Round %d) is not correct. Following is the compilation error message, where we use <error></error> to signal the position of the error.\n\n%s\n\nBefore producing the Lean 4 code to formally prove the given theorem, provide a detailed analysis of the error message.", round, errMsg)
+}
+
+// ExtractGoedelProof pulls the proof out of a ```lean4 / ```lean fenced block,
+// matching Goedel's extrac_code extraction (last fenced block wins). Returns
+// the input unchanged if no fence is found (e.g. a bare tactic line).
+func ExtractGoedelProof(output string) string {
+	last := ""
+	for _, fence := range []string{"```lean4\n", "```lean\n"} {
+		for {
+			i := strings.Index(output, fence)
+			if i < 0 {
+				break
+			}
+			rest := output[i+len(fence):]
+			j := strings.Index(rest, "```")
+			if j < 0 {
+				break
+			}
+			last = rest[:j]
+			output = rest[j+3:]
+		}
+	}
+	if last == "" {
+		return output
+	}
+	return strings.Trim(last, "\n")
+}
+
 // Plan asks the planner for the next action.
 func (p *ModelPolicy) Plan(ctx context.Context, th Theorem, st *State, history []string) (Action, error) {
 	var sb strings.Builder
@@ -315,13 +383,51 @@ func (p *ModelPolicy) Plan(ctx context.Context, th Theorem, st *State, history [
 	return parseAction(raw)
 }
 
-// Execute materializes the action as Lean. For "whole_proof" the planner's
-// code IS the proposed proof, so we use it directly (no second round-trip).
-// For "tactic" the executor (Goedel) produces the concrete tactic line.
+// Execute materializes the action as Lean.
+//
+// Goedel-native paths (the executor is Goedel-Prover-V2): prompts are rendered
+// in the model's TRAINED format (GoedelInitialPrompt / GoedelCorrectionPrompt,
+// verified against Goedel-LM/Goedel-Prover-V2 on 2026-12-12) and outputs are
+// extracted with the trained fence format. An out-of-distribution template
+// would silently cost benchmark accuracy.
+//
+//   - whole_proof with planner-supplied code: used directly (no round-trip).
+//   - correction (last verifier result was a Lean error): Goedel self-correction
+//     feedback turn appended to the prior attempt (their trained format).
+//   - whole_proof without code: Goedel initial-generation prompt (statement in
+//     its ":= by sorry" training form), proof extracted from the ```lean4 fence.
+//   - tactic / generic: fallback template for non-Goedel executors.
 func (p *ModelPolicy) Execute(ctx context.Context, th Theorem, st *State, action Action) (string, error) {
 	if action.Kind == "whole_proof" && strings.TrimSpace(action.Code) != "" {
 		return action.Code, nil
 	}
+
+	// Goedel self-correction: trained feedback turn after a failed attempt.
+	if lastErr := lastLeanError(st); lastErr != "" {
+		msgs := []llm.Message{
+			{Role: "user", Content: GoedelInitialPrompt(goedelStatement(st))},
+			{Role: "assistant", Content: st.LastOutput},
+			{Role: "user", Content: GoedelCorrectionPrompt(st.CorrectionRound+1, lastErr)},
+		}
+		out, err := p.Executor.Complete(ctx, msgs, 0.2, p.MaxTokens)
+		if err != nil {
+			return "", err
+		}
+		return ExtractGoedelProof(out), nil
+	}
+
+	// Goedel initial generation (whole_proof without planner code).
+	if action.Kind == "whole_proof" {
+		out, err := p.Executor.Complete(ctx, []llm.Message{
+			{Role: "user", Content: GoedelInitialPrompt(goedelStatement(st))},
+		}, 0.2, p.MaxTokens)
+		if err != nil {
+			return "", err
+		}
+		return ExtractGoedelProof(out), nil
+	}
+
+	// Generic fallback (tactic actions, non-Goedel executors).
 	var sb strings.Builder
 	sb.WriteString("Theorem:\n")
 	sb.WriteString(th.Statement)
@@ -340,6 +446,24 @@ func (p *ModelPolicy) Execute(ctx context.Context, th Theorem, st *State, action
 		{Role: "user", Content: sb.String()},
 	}
 	return p.Executor.Complete(ctx, msgs, 0.2, p.MaxTokens)
+}
+
+// goedelStatement returns the theorem statement in Goedel's training form
+// (ending at ":= by sorry"); falls back to the state's goal text.
+func goedelStatement(st *State) string {
+	if st.StatementWithSorry != "" {
+		return st.StatementWithSorry
+	}
+	return st.Goals
+}
+
+// lastLeanError returns the Lean error text from the state's last verifier
+// result, or "" if there was none.
+func lastLeanError(st *State) string {
+	if st.LastResult == nil || !st.LastResult.HasError() {
+		return ""
+	}
+	return st.LastResult.ErrorText()
 }
 
 // Score is a no-op: search is planner-driven; beam is just a cap. A

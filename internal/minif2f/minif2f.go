@@ -14,10 +14,11 @@ import (
 
 // Theorem is one benchmark problem.
 type Theorem struct {
-	ID        string // e.g. "nat.add_comm0"
-	File      string // source file
-	Statement string // full theorem signature + statement
-	Header    string // imports needed (e.g. "import Mathlib")
+	ID                 string // e.g. "nat.add_comm0"
+	File               string // source file
+	Statement          string // full theorem signature + statement
+	StatementWithSorry string // statement with ":= by sorry" (executor training form)
+	Header             string // imports needed (e.g. "import Mathlib")
 }
 
 // theoremRe matches "theorem <name> ... :" up to the proof delimiter.
@@ -99,7 +100,13 @@ func parseFile(path string) ([]Theorem, error) {
 		if len(statements) > 1 {
 			id = fmt.Sprintf("%s#%d", id, i)
 		}
-		out = append(out, Theorem{ID: id, File: path, Statement: stripProof(stmt), Header: header})
+		out = append(out, Theorem{
+			ID:                 id,
+			File:               path,
+			Statement:          stripProof(stmt),
+			StatementWithSorry: withSorry(stmt),
+			Header:             header,
+		})
 	}
 	return out, nil
 }
@@ -115,6 +122,14 @@ var proofDelimRe = regexp.MustCompile(`(?s)\s*:=\s*(by\s+)?sorry\s*$`)
 // statement, leaving "theorem name ... :=".
 func stripProof(stmt string) string {
 	return strings.TrimRight(proofDelimRe.ReplaceAllString(stmt, " :="), " \n")
+}
+
+// withSorry returns the statement in the executor's trained form: the dataset
+// already ships ":= by sorry", so this normalizes any proof body back to
+// ":= by sorry" (Goedel-Prover-V2 keeps the sorry tail on the statement).
+func withSorry(stmt string) string {
+	s := strings.TrimRight(proofDelimRe.ReplaceAllString(stmt, ""), " \n")
+	return s + " := by sorry"
 }
 
 func dedup(in []string) []string {
