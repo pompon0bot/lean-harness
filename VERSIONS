@@ -14,6 +14,11 @@ kimina-lean-server:  https://github.com/project-numina/kimina-lean-server
                      DEPLOY IMAGE: rebuilt in deploy/verifier/ (Dockerfile+server/client/prisma
                      vendored at fb2393d, Dockerfile patched to UPSTREAM repl), pushed to
                      ghcr.io/pompon0bot/lean-harness/verifier via verifier-build.yml (manual).
+                     LIVE: :latest = sha256:75599078a8c91e39a4c499ce36285b5681994630618db813b410dbee1c643364
+                     (sha aaa20c6e, 2026-12-12; smoke test proved 2+2=4 by decide in 11ms).
+                     NOTE: deploy Dockerfile must set LEAN_SERVER_MAX_REPL_MEM=12G — the 8G
+                     default kills the REPL silently during Mathlib import (empty stdout ->
+                     "JSON decode error" -> HTTP 500). Root-caused via local ulimit repro.
                      Rebuild when: kimina SHA changes, repl/mathlib tag bumps, server bugs.
 repl (ENGINE):       https://github.com/leanprover-community/repl   [UPSTREAM — not the FrederickPu fork]
                      tag v4.26.0, commit a9a6f5bac483d65d08f6226e0ed653f03c479fb7
