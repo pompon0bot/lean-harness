@@ -30,7 +30,7 @@ ENV LEAN_SERVER_LEAN_VERSION=${LEAN_SERVER_LEAN_VERSION} \
     # LEAN_SERVER_API_KEY is provided at runtime via docker-compose (.env) or -e
 
 RUN apt-get update && apt-get install -y \
-      ca-certificates curl git build-essential unzip jq nodejs \
+      ca-certificates curl git build-essential unzip jq nodejs npm \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 COPY setup.sh /usr/local/bin/
@@ -51,7 +51,7 @@ COPY pyproject.toml uv.lock README-client.md ./
 RUN uv export --extra server --no-dev --no-emit-project > requirements.txt \
  && pip install --no-cache-dir -r requirements.txt \
  && pip install --no-cache-dir -e . \
- && (prisma generate || (rm -rf /root/.cache/prisma-python && prisma generate))
+ && PRISMA_NODEENV_EXTRA_ARGS="--node=22" prisma generate
 
 EXPOSE ${LEAN_SERVER_PORT}
 
