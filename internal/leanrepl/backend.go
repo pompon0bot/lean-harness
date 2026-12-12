@@ -26,7 +26,7 @@ func (b *Backend) Check(ctx context.Context, id, code, infotree string, timeoutS
 		timeout = 120 * time.Second
 	}
 	// The header for pool reuse is derived from the code's import lines
-	// (kimina splits header/body; we keep it simple: group by the import block).
+	// (the reference server splits header/body; we keep it simple: group by the import block).
 	header := extractHeader(code)
 	body := stripHeader(code)
 

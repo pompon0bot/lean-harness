@@ -2,7 +2,7 @@
 //
 // Design: ONE loop, rich action space. The planner (Qwen) observes the
 // theorem and the current proof state, then selects an action; the executor
-// (Goedel) materializes the action as Lean code; the verifier (kimina/repl)
+// (Goedel) materializes the action as Lean code; the verifier (leanrepl)
 // is the only oracle. Whole-proof generation (tier 1) and best-first
 // exploration (tier 2) are not separate modes — they are actions/policies
 // available within this single loop. We assume a sufficiently capable planner

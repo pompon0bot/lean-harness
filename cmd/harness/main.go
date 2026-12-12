@@ -7,7 +7,7 @@
 //	harness [flags]
 //
 // All model access is OpenAI-compatible /v1; the verifier is a
-// kimina-compatible HTTP endpoint. Nothing here is vendor-specific.
+// Lean REPL in-process. Nothing here is vendor-specific.
 package main
 
 import (
@@ -27,29 +27,26 @@ import (
 	"github.com/pompon0bot/lean-harness/internal/leanrepl"
 	"github.com/pompon0bot/lean-harness/internal/llm"
 	"github.com/pompon0bot/lean-harness/internal/minif2f"
-	"github.com/pompon0bot/lean-harness/internal/verifier"
 )
 
 func main() {
 	var (
-		datasetDir      = flag.String("dataset", "", "miniF2F-lean4 directory (required unless -theorem given)")
-		theoremFile     = flag.String("theorem", "", "single theorem .lean file (alternative to -dataset)")
-		verifierURL     = flag.String("verifier", getenv("VERIFIER_URL", "http://127.0.0.1:8010"), "kimina-compatible verifier base URL")
-		plannerURL      = flag.String("planner-url", getenv("OPENAI_BASE_URL", ""), "planner OpenAI-compatible base URL")
-		plannerModel    = flag.String("planner-model", getenv("PLANNER_MODEL", ""), "planner model name")
-		executorURL     = flag.String("executor-url", getenv("OPENAI_BASE_URL", ""), "executor OpenAI-compatible base URL")
-		executorModel   = flag.String("executor-model", getenv("EXECUTOR_MODEL", ""), "executor model name")
-		apiKey          = flag.String("api-key", getenv("OPENAI_API_KEY", "not-needed"), "OpenAI API key")
-		maxTheorems     = flag.Int("limit", 0, "max theorems to run (0 = all)")
-		maxSteps        = flag.Int("max-steps", 24, "max actions per theorem")
-		beamWidth       = flag.Int("beam", 4, "beam width")
-		outDir          = flag.String("out", "results", "directory for run artifacts")
-		verifierBackend = flag.String("verifier-backend", getenv("VERIFIER_BACKEND", "http"), "verifier backend: http (kimina) | inprocess (Go leanrepl)")
-		replPath        = flag.String("repl-path", "", "inprocess: path to the repl binary")
-		projectDir      = flag.String("project-dir", "", "inprocess: mathlib4 project dir (REPL cwd)")
-		replMemGB       = flag.Int64("repl-mem-gb", 12, "inprocess: RLIMIT_AS per REPL in GB (8G kills Mathlib import)")
-		replPoolSize    = flag.Int("repl-pool", 4, "inprocess: max concurrent REPLs")
-		replMaxUses     = flag.Int("repl-max-uses", -1, "inprocess: commands per REPL before recycle (-1 = unlimited)")
+		datasetDir    = flag.String("dataset", "", "miniF2F-lean4 directory (required unless -theorem given)")
+		theoremFile   = flag.String("theorem", "", "single theorem .lean file (alternative to -dataset)")
+		plannerURL    = flag.String("planner-url", getenv("OPENAI_BASE_URL", ""), "planner OpenAI-compatible base URL")
+		plannerModel  = flag.String("planner-model", getenv("PLANNER_MODEL", ""), "planner model name")
+		executorURL   = flag.String("executor-url", getenv("OPENAI_BASE_URL", ""), "executor OpenAI-compatible base URL")
+		executorModel = flag.String("executor-model", getenv("EXECUTOR_MODEL", ""), "executor model name")
+		apiKey        = flag.String("api-key", getenv("OPENAI_API_KEY", "not-needed"), "OpenAI API key")
+		maxTheorems   = flag.Int("limit", 0, "max theorems to run (0 = all)")
+		maxSteps      = flag.Int("max-steps", 24, "max actions per theorem")
+		beamWidth     = flag.Int("beam", 4, "beam width")
+		outDir        = flag.String("out", "results", "directory for run artifacts")
+		replPath      = flag.String("repl-path", "", "path to the repl binary (required)")
+		projectDir    = flag.String("project-dir", "", "mathlib4 project dir, REPL cwd (required)")
+		replMemGB     = flag.Int64("repl-mem-gb", 12, "RLIMIT_AS per REPL in GB (8G kills Mathlib import)")
+		replPoolSize  = flag.Int("repl-pool", 4, "max concurrent REPLs")
+		replMaxUses   = flag.Int("repl-max-uses", -1, "commands per REPL before recycle (-1 = unlimited)")
 	)
 	flag.Parse()
 
@@ -98,33 +95,20 @@ func main() {
 	fmt.Printf("loaded %d theorems\n", len(theorems))
 
 	// --- wire the loop -----------------------------------------------------
-	// Verifier backend: "http" = kimina server over HTTP; "inprocess" = the Go
-	// leanrepl package spawning the repl binary directly (no network layer).
-	var v agent.Verifier
-	switch *verifierBackend {
-	case "http":
-		hc := verifier.New(*verifierURL)
-		if err := hc.Health(ctx); err != nil {
-			fatal("verifier health check failed (%s): %v", *verifierURL, err)
-		}
-		v = hc
-	case "inprocess":
-		if *replPath == "" || *projectDir == "" {
-			fatal("-verifier-backend=inprocess requires -repl-path and -project-dir")
-		}
-		pool := leanrepl.NewPool(leanrepl.ReplConfig{
-			ReplPath:    *replPath,
-			ProjectDir:  *projectDir,
-			MaxMemBytes: *replMemGB * 1024 * 1024 * 1024,
-		}, *replPoolSize, *replMaxUses)
-		defer pool.Close()
-		_ = pool // keep reference for clarity
-		v = leanrepl.NewClient(leanrepl.NewBackend(pool))
-		fmt.Printf("in-process leanrepl: repl=%s project=%s mem=%dGB pool=%d\n",
-			*replPath, *projectDir, *replMemGB, *replPoolSize)
-	default:
-		fatal("unknown -verifier-backend %q (want http|inprocess)", *verifierBackend)
+	// The verifier is the in-process leanrepl backend: the repl binary is
+	// spawned directly, no server layer.
+	if *replPath == "" || *projectDir == "" {
+		fatal("-repl-path and -project-dir are required")
 	}
+	pool := leanrepl.NewPool(leanrepl.ReplConfig{
+		ReplPath:    *replPath,
+		ProjectDir:  *projectDir,
+		MaxMemBytes: *replMemGB * 1024 * 1024 * 1024,
+	}, *replPoolSize, *replMaxUses)
+	defer pool.Close()
+	v := leanrepl.NewClient(leanrepl.NewBackend(pool))
+	fmt.Printf("leanrepl: repl=%s project=%s mem=%dGB pool=%d\n",
+		*replPath, *projectDir, *replMemGB, *replPoolSize)
 	policy := &agent.ModelPolicy{
 		Planner:   llm.New(*plannerURL, *apiKey, *plannerModel),
 		Executor:  llm.New(*executorURL, *apiKey, *executorModel),
@@ -172,7 +156,7 @@ func main() {
 		"theorems_per_hr": float64(proved) / elapsed.Hours(),
 		"planner":         map[string]string{"url": *plannerURL, "model": *plannerModel},
 		"executor":        map[string]string{"url": *executorURL, "model": *executorModel},
-		"verifier":        *verifierURL,
+		"verifier":        "leanrepl (in-process)",
 		"budget":          map[string]int{"max_steps": *maxSteps, "beam": *beamWidth},
 	}
 	if len(outcomes) > 0 {

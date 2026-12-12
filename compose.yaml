@@ -3,60 +3,38 @@
 # deploy host where real containers run.
 #
 # Usage:
-#   docker compose up -d verifier          # Lean verification server
 #   docker compose run --rm harness ...    # one-off harness command
 #
 # Images:
-#   verifier: ghcr.io/pompon0bot/lean-harness/verifier — OUR rebuild of
-#             kimina-lean-server with upstream repl (deploy/verifier/ +
-#             verifier-build.yml, manual trigger). No fallback: the stale
-#             upstream prebuilt image (fork-based, Jul 2025) is NOT supported.
-#   harness:  ghcr.io/pompon0bot/lean-harness/harness (built by CI, pushed)
+#   harness: ghcr.io/pompon0bot/lean-harness/harness (built by CI, pushed).
+#            Single static binary; the Lean REPL is spawned in-process
+#            (-repl-path / -project-dir), so there is no verifier service.
+#
+# The repl binary + mathlib4 project must be present in the image or mounted
+# (see harness service volumes below).
 
 name: lean-harness
 
 services:
-  verifier:
-    image: ${KIMINA_IMAGE:-ghcr.io/pompon0bot/lean-harness/verifier:latest}
-    ports:
-      - "127.0.0.1:8010:8000"
-    environment:
-      LEAN_SERVER_HOST: 0.0.0.0
-      LEAN_SERVER_PORT: "8000"
-      LEAN_SERVER_MAX_REPLS: "8"
-      LEAN_SERVER_MAX_REPL_MEM: 12G
-      LEAN_SERVER_LOG_LEVEL: INFO
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 30s
-    # Verifier runs untrusted-ish generated Lean code: keep it locked down.
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privs:true
-    mem_limit: 16g
-    pids_limit: 512
-
   harness:
     image: ${HARNESS_IMAGE:-ghcr.io/pompon0bot/lean-harness/harness:latest}
-    depends_on:
-      verifier:
-        condition: service_healthy
     environment:
       # Model endpoint (OpenAI-compatible); set in .env on the deploy host.
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-http://host.docker.internal:8000/v1}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-not-needed}
-      MODEL: ${MODEL:-}
-      VERIFIER_URL: http://verifier:8000
-    # Harness is a static binary: no caps, read-only, no privs.
+      PLANNER_MODEL: ${PLANNER_MODEL:-}
+      EXECUTOR_MODEL: ${EXECUTOR_MODEL:-}
+    # Lean toolchain artifacts: repl binary + mathlib4 project (with oleans).
+    # Mount from the host; paths must match the -repl-path/-project-dir flags.
+    volumes:
+      - ${LEAN_WORKSPACE:-./workspace}:/lean:ro
+    command: []  # override via `docker compose run --rm harness <args>`
+    # Harness is a static binary: no caps, read-only rootfs, no privs.
+    # (The repl subprocess writes only within its project dir; if that needs
+    #  to be writable, mount it rw instead of :ro.)
     read_only: true
     cap_drop: [ALL]
     security_opt:
       - no-new-privs:true
-    mem_limit: 2g
-    pids_limit: 128
+    mem_limit: 16g   # REPL memory cap is 12G by default (-repl-mem-gb)
+    pids_limit: 512

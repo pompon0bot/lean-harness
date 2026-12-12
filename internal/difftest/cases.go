@@ -15,7 +15,7 @@ type Case struct {
 
 // Cases returns the built-in corpus exercising every verdict path.
 // Expected verdicts were established 2026-12-12 by differential agreement
-// between the Go leanrepl backend and live kimina (11/11 agree).
+// between the Go leanrepl backend and a reference Lean server (11/11 agree).
 func Cases() []Case {
 	return []Case{
 		{"proved_decide", "example : 2 + 2 = 4 := by decide", "proved"},

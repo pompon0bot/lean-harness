@@ -4,11 +4,14 @@
 package fakes
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+
+	"github.com/pompon0bot/lean-harness/internal/verifier"
 )
 
 // FakeLLM is an OpenAI-compatible /v1 server that replies with scripted
@@ -98,12 +101,12 @@ func (f *FakeLLM) handle(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
-// FakeVerifier is a kimina-compatible /api/check + /health server with a
-// programmable verdict function.
+// FakeVerifier is an in-process oracle double: it satisfies verifier.Verifier
+// with a programmable verdict function, so the agent loop can be tested
+// without a Lean toolchain.
 type FakeVerifier struct {
 	mu      sync.Mutex
 	verdict func(code string) FakeVerdict
-	Server  *httptest.Server
 	Calls   []string // codes it was asked to check
 }
 
@@ -114,68 +117,34 @@ type FakeVerdict struct {
 	Goals  string // goal state when not proved (infotree mode)
 }
 
-// NewFakeVerifier starts a fake verifier. verdict is called per snippet.
+// NewFakeVerifier creates a fake oracle. verdict is called per snippet.
 func NewFakeVerifier(verdict func(code string) FakeVerdict) *FakeVerifier {
-	f := &FakeVerifier{verdict: verdict}
-	f.Server = httptest.NewServer(http.HandlerFunc(f.handle))
-	return f
+	return &FakeVerifier{verdict: verdict}
 }
 
-// URL is the base URL for a verifier.Client.
-func (f *FakeVerifier) URL() string { return f.Server.URL }
+// CheckOne implements verifier.Verifier.
+func (f *FakeVerifier) CheckOne(ctx context.Context, id, code, infotree string, timeoutSec float64) (*verifier.CommandResponse, error) {
+	f.mu.Lock()
+	f.Calls = append(f.Calls, code)
+	f.mu.Unlock()
 
-// Close shuts the server down.
-func (f *FakeVerifier) Close() { f.Server.Close() }
-
-func (f *FakeVerifier) handle(w http.ResponseWriter, r *http.Request) {
-	switch {
-	case strings.HasSuffix(r.URL.Path, "/health"):
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status":"ok"}`))
-	case strings.HasSuffix(r.URL.Path, "/api/check"):
-		var req struct {
-			Snippets []struct {
-				ID   string `json:"id"`
-				Code string `json:"code"`
-			} `json:"snippets"`
+	v := f.verdict(code)
+	resp := &verifier.CommandResponse{ID: id, Time: 0.1}
+	if !v.Proved {
+		if v.Error != "" {
+			resp.Response.Messages = []verifier.Message{{
+				Severity: verifier.SeverityError,
+				Pos:      verifier.Pos{Line: 1, Column: 1},
+				EndPos:   verifier.Pos{Line: 1, Column: 10},
+				Data:     v.Error,
+			}}
+		} else {
+			resp.Response.Sorries = []verifier.Sorry{{
+				Pos:    verifier.Pos{Line: 2, Column: 1},
+				EndPos: verifier.Pos{Line: 2, Column: 6},
+				Goal:   v.Goals,
+			}}
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		f.mu.Lock()
-		for _, s := range req.Snippets {
-			f.Calls = append(f.Calls, s.Code)
-		}
-		f.mu.Unlock()
-
-		results := []map[string]any{}
-		for _, s := range req.Snippets {
-			v := f.verdict(s.Code)
-			// Real kimina shape: result nests the REPL payload under "response".
-			payload := map[string]any{"env": 0}
-			if !v.Proved {
-				if v.Error != "" {
-					payload["messages"] = []map[string]any{{
-						"severity": "error",
-						"pos":      map[string]int{"line": 1, "column": 1},
-						"endPos":   map[string]int{"line": 1, "column": 10},
-						"data":     v.Error,
-					}}
-				} else {
-					payload["sorries"] = []map[string]any{{
-						"pos":        map[string]int{"line": 2, "column": 1},
-						"endPos":     map[string]int{"line": 2, "column": 6},
-						"goal":       v.Goals,
-						"proofState": 0,
-					}}
-				}
-			}
-			results = append(results, map[string]any{"id": s.ID, "time": 0.1, "response": payload})
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"results": results})
-	default:
-		http.NotFound(w, r)
 	}
+	return resp, nil
 }

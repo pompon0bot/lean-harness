@@ -5,7 +5,7 @@ targeting a planner/executor/replanner stack for hard theorems.
 
 ## Architecture
 
-- **Verifier:** kimina-lean-server (FastAPI over leanprover-community/repl).
+- **Verifier:** in-process Go `leanrepl` backend — spawns leanprover-community/repl directly (stdio JSON protocol, REPL pool), no server layer.
   Built from source with pinned SHAs — see `VERSIONS`. Docker is NOT usable in
   the dev sandbox (seccomp-blocked); the server runs host-direct there and in
   a container on the deploy host.
@@ -37,7 +37,7 @@ extract-and-run pipeline and its caveats.
 | Path | What |
 |---|---|
 | `cmd/harness/` | harness binary + image build + static gate |
-| `workspace/` | (gitignored) pinned verifier stack: repl, mathlib4, kimina |
+| `workspace/` | (gitignored) pinned Lean stack: repl, mathlib4, miniF2F dataset |
 | `VERSIONS` | every pin: toolchains, SHAs, image digests, gotchas |
 
 ## CI
@@ -45,4 +45,3 @@ extract-and-run pipeline and its caveats.
 - `ci.yml` (every push/PR): bazel build + static gate + compose schema
   validation + harness image build/push to ghcr.io. Fast.
 - `compose-e2e.yml` (manual/nightly): full `docker compose up` with the real
-  Kimina image — the expensive one, never runs by accident.

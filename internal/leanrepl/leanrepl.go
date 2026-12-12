@@ -1,9 +1,9 @@
 // Package leanrepl is a Go implementation of the Lean REPL backend: it
 // spawns the leanprover-community/repl binary as a subprocess and speaks its
-// line-delimited JSON protocol over stdio — the same contract kimina-lean-server
-// implements, minus the HTTP layer.
+// line-delimited JSON protocol over stdio (the leanprover-community/repl
+// contract; protocol details validated 2026-12-12 against a reference server).
 //
-// Protocol (from kimina's repl.py, validated against the live server):
+// Protocol (validated 2026-12-12 against a reference server):
 //
 //	write:  {"cmd": "<lean code>"} + "\n\n"   (first command per REPL)
 //	        {"cmd": ..., "env": 0, "gc": true} (subsequent commands)
@@ -102,7 +102,7 @@ func Start(ctx context.Context, cfg ReplConfig, header string) (*Repl, error) {
 		}
 	}
 
-	// If a header was provided, send it as the first command (kimina parity:
+	// If a header was provided, send it as the first command (reference parity:
 	// headers don't count toward uses).
 	if strings.TrimSpace(header) != "" {
 		if _, err := r.sendRaw(ctx, Command{Cmd: header}); err != nil {
@@ -122,7 +122,7 @@ func (r *Repl) applyMemCap(bytes int64) error {
 	// ulimit -v takes kilobytes.
 	kb := bytes / 1024
 	// Re-spawn under a shell that sets the limit then execs the real command.
-	// This mirrors kimina's preexec_fn setrlimit(RLIMIT_AS).
+	// This mirrors the reference server's setrlimit(RLIMIT_AS) approach.
 	r.cmd.Process.Kill()
 	r.cmd.Wait()
 
@@ -171,7 +171,7 @@ func (r *Repl) Send(ctx context.Context, code, infotree string, timeout time.Dur
 	if infotree != "" {
 		c.Infotree = infotree
 	}
-	// Subsequent commands (not the first) get env:0 + gc:true (kimina parity).
+	// Subsequent commands (not the first) get env:0 + gc:true (reference parity).
 	if r.uses > 0 {
 		zero := 0
 		t := true
@@ -195,13 +195,13 @@ func (r *Repl) Send(ctx context.Context, code, infotree string, timeout time.Dur
 }
 
 // sendRaw writes the JSON payload and reads the response until the blank-line
-// terminator, then drains stderr (kimina raises on non-empty stderr).
+// terminator, then drains stderr (reference impl raises on non-empty stderr).
 func (r *Repl) sendRaw(ctx context.Context, c Command) (*Response, error) {
 	payload, err := json.Marshal(c)
 	if err != nil {
 		return nil, err
 	}
-	// The repl protocol: JSON line + "\n\n" terminator (kimina parity).
+	// The repl protocol: JSON line + "\n\n" terminator (reference parity).
 	payload = append(payload, '\n', '\n')
 
 	if err := sendWithDone(ctx, r.stdin, payload); err != nil {
@@ -237,7 +237,7 @@ func (r *Repl) sendRaw(ctx context.Context, c Command) (*Response, error) {
 
 	raw := buf.Bytes()
 	if len(bytes.TrimSpace(raw)) == 0 {
-		// Empty response: check stderr for the real error (kimina parity —
+		// Empty response: check stderr for the real error (reference parity —
 		// this is exactly the 8G-cap failure mode: REPL dies silently).
 		errTxt := r.drainStderr()
 		if errTxt != "" {
@@ -301,7 +301,7 @@ func (r *Repl) Close() error {
 	r.closed = true
 	r.stdin.Close()
 	if r.cmd.Process != nil {
-		// Kill the whole process group (kimina parity: os.killpg SIGKILL).
+		// Kill the whole process group (reference parity: kill process group SIGKILL).
 		syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL)
 	}
 	return r.cmd.Wait()
@@ -372,7 +372,7 @@ func (r *Response) ErrorText() string {
 	return strings.Join(parts, "\n")
 }
 
-// Pool manages a set of REPLs (Go port of kimina's manager.py).
+// Pool manages a set of REPLs (Go port of the reference server's REPL manager).
 type Pool struct {
 	cfg        ReplConfig
 	MaxRepls   int
@@ -445,7 +445,7 @@ func (p *Pool) release(r *Repl) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.busy--
-	// Recycle when the use budget is spent (kimina: exhausted REPLs close).
+	// Recycle when the use budget is spent (reference: exhausted REPLs close).
 	if p.MaxUses >= 0 && r.uses >= p.MaxUses {
 		go r.Close()
 		return

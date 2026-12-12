@@ -18,9 +18,12 @@ type Client struct {
 // NewClient wraps a backend in a verifier-compatible client.
 func NewClient(b *Backend) *Client { return &Client{backend: b} }
 
+// compile-time proof that Client satisfies the oracle interface.
+var _ verifier.Verifier = (*Client)(nil)
+
 // CheckOne verifies one snippet, mapping the in-process response onto
 // verifier.CommandResponse so downstream code (agent loop, tracing) is
-// backend-agnostic.
+// backend-agnostic. *Client satisfies verifier.Verifier.
 func (c *Client) CheckOne(ctx context.Context, id, code, infotree string, timeoutSec float64) (*verifier.CommandResponse, error) {
 	res, err := c.backend.Check(ctx, id, code, infotree, timeoutSec)
 	if err != nil {

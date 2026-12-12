@@ -1,52 +1,46 @@
 # VERSIONS — pinned artifacts for the Lean proof-search harness
 # Every component pinned by commit SHA / exact version. Recorded 2026-12-12.
-# Rebuild procedure: see workspace/kimina-lean-server (run server directly;
-# docker is NOT usable in this container — no capabilities for namespaces/mounts).
+# NOTE (2026-12-12): kimina-lean-server support REMOVED — the verifier is now
+# the in-process Go leanrepl backend (internal/leanrepl). The historical
+# kimina pins below are kept for provenance only; nothing in the repo depends
+# on them anymore. The ghcr verifier image (sha256:75599078...) is retired.
 
 ## Lean toolchain
 lean:            leanprover/lean4:v4.26.0  (elan-managed, commit d8204c9fd894f91bbb2cdfec5912ec8196fd8562)
 elan:            installed via official elan-init.sh (master at install time)
 
-## Verifier stack (workspace/)
-kimina-lean-server:  https://github.com/project-numina/kimina-lean-server
-                     commit fb2393de3461db35eda4c714e3fd21187e92ec90 (main, Jan 2026)
-                     python deps: locked via repo requirements.txt (uv export), python 3.13 venv
-                     DEPLOY IMAGE: rebuilt in deploy/verifier/ (Dockerfile+server/client/prisma
-                     vendored at fb2393d, Dockerfile patched to UPSTREAM repl), pushed to
-                     ghcr.io/pompon0bot/lean-harness/verifier via verifier-build.yml (manual).
-                     LIVE: :latest = sha256:75599078a8c91e39a4c499ce36285b5681994630618db813b410dbee1c643364
-                     (sha aaa20c6e, 2026-12-12; smoke test proved 2+2=4 by decide in 11ms).
-                     NOTE: deploy Dockerfile must set LEAN_SERVER_MAX_REPL_MEM=12G — the 8G
-                     default kills the REPL silently during Mathlib import (empty stdout ->
-                     "JSON decode error" -> HTTP 500). Root-caused via local ulimit repro.
-                     Rebuild when: kimina SHA changes, repl/mathlib tag bumps, server bugs.
+## Lean stack (workspace/, gitignored — reproducible from these pins)
 repl (ENGINE):       https://github.com/leanprover-community/repl   [UPSTREAM — not the FrederickPu fork]
                      tag v4.26.0, commit a9a6f5bac483d65d08f6226e0ed653f03c479fb7
                      built with `lake build` -> .lake/build/bin/repl
 mathlib4:            https://github.com/leanprover-community/mathlib4
                      tag v4.26.0, commit 2df2f0150c275ad53cb3c90f7c98ec15a56a1a67
                      oleans via `lake exe cache get` (7727 files, ~6.4GB workspace)
+minif2f:             https://github.com/yangky11/miniF2F-lean4 (dataset; 244 Valid + 244 Test)
 
-## In-process Lean REPL backend (Go, 2026-12-12)
-leanrepl:          internal/leanrepl — Go port of kimina's REPL management
-                     (repl.py + manager.py), spawns the repl binary directly,
-                     stdio JSON protocol, REPL pool, RLIMIT_AS memory cap.
-                     NO Python, NO HTTP layer. Selected via
-                     -verifier-backend=inprocess (http = kimina, still default).
-                     CORRECTNESS GATE: cmd/difftest runs identical snippets
-                     through both backends and asserts verdict agreement.
-                     Result 2026-12-12: 11/11 AGREE (proved/lean_error/sorry
-                     paths + 3 miniF2F theorems) vs live kimina @ 127.0.0.1:8010.
-                     Memory cap default 12G (8G kills Mathlib import — see gotchas).
+## Verifier: in-process Go leanrepl backend (2026-12-12)
+leanrepl:          internal/leanrepl — spawns the repl binary directly
+                     (lake env <repl>, cwd=mathlib4 project dir), stdio JSON
+                     protocol, REPL pool, RLIMIT_AS memory cap (default 12G —
+                     8G kills the REPL silently during Mathlib import; empty
+                     stdout -> "no output" error). No Python, no HTTP, no server.
+                     Harness flags: -repl-path, -project-dir, -repl-mem-gb,
+                     -repl-pool, -repl-max-uses.
+                     CORRECTNESS GATE: internal/difftest corpus (known
+                     input/output pairs) + cmd/difftest validates the backend
+                     against expected verdicts; hermetic well-formedness test
+                     runs in CI. Last full run 2026-12-12: 11/11 pass.
+                     Protocol details were validated 2026-12-12 against a
+                     reference Lean server (kimina-lean-server @ fb2393d,
+                     since removed from this repo); verdicts agreed 11/11.
 
 ## Experiment result: upstream repl vs FrederickPu fork
-- Upstream repl v4.26.0 WORKS with kimina-lean-server @ fb2393d. Fork NOT needed.
-- Gotchas found (config, not code):
-  1. Server spawns `lake` from PATH -> elan bin must be on server's PATH.
-  2. RLIMIT_AS per REPL: default 8G too low for Mathlib warm-up -> set
-     LEAN_SERVER_MAX_REPL_MEM=12G (box has 125G RAM).
-  3. Port 8000 occupied on this box -> server on 8010.
-  4. `prisma generate` must run with .venv/bin on PATH.
+- Upstream repl v4.26.0 WORKS with the reference server. Fork NOT needed.
+- Gotchas found (config, not code) — still apply to leanrepl:
+  1. `lake` is spawned from PATH -> elan bin must be on the harness's PATH.
+  2. RLIMIT_AS per REPL: 8G too low for Mathlib warm-up -> use 12G
+     (-repl-mem-gb; box has 125G RAM). The failure mode is SILENT (REPL dies
+     during import, empty stdout) — leanrepl surfaces it as "no output".
 
 ## Tooling
 go:                1.27.5 linux/amd64, /usr/local/go (official tarball, sha256 verified)
@@ -88,15 +82,12 @@ Verified: harness image ran under proot, exit 0. Caveats: proot is userspace emu
 no network namespace (uses host network); extract layers preserving modes + handling
 absolute symlinks/whiteouts manually (python tarfile, skip .wh.* files).
 
-## Server runtime config (workspace/kimina-lean-server/.env)
-LEAN_SERVER_HOST=127.0.0.1
-LEAN_SERVER_PORT=8010
-LEAN_SERVER_REPL_PATH=/home/user/lean-harness/workspace/repl/.lake/build/bin/repl
-LEAN_SERVER_PROJECT_DIR=/home/user/lean-harness/workspace/mathlib4
-LEAN_SERVER_MAX_REPLS=8
-LEAN_SERVER_MAX_REPL_MEM=12G
-start script: /tmp/start-kimina.sh (recreate if lost: see above)
-
-## Smoke test (passed 2026-12-12)
-POST /api/check with 4 snippets (good decide / bad decide / norm_num / induction theorem):
-all classified correctly (errors + warnings surfaced), 3s total incl. warm REPL.
+## Historical (removed 2026-12-12): kimina-lean-server reference stack
+- kimina-lean-server @ fb2393de3461db35eda4c714e3fd21187e92ec90 (project-numina),
+  python 3.13, FastAPI. Used 2026-12-12 as the reference verifier while building
+  leanrepl; verdicts agreed 11/11 on the difftest corpus. Removed from the repo
+  (deploy/verifier/, verifier-build.yml, compose verifier service, HTTP client).
+- Retired image: ghcr.io/pompon0bot/lean-harness/verifier:latest
+  = sha256:75599078a8c91e39a4c499ce36285b5681994630618db813b410dbee1c643364
+- Lesson retained: the reference server's 8G default REPL memory cap kills the
+  REPL silently during Mathlib import — the origin of the 12G default in leanrepl.

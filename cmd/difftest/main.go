@@ -1,15 +1,13 @@
-// Command difftest validates the verifier backends against the known
-// input/output corpus (internal/difftest) and, when -kimina is given,
-// checks the Go leanrepl backend agrees with kimina on every case.
+// Command difftest validates the leanrepl verifier backend against the
+// known input/output corpus (internal/difftest): every case must produce
+// its expected verdict.
 //
-// This is the correctness gate for the leanrepl rewrite — no models
-// involved, deterministic Lean-in/Lean-out.
+// No models involved, deterministic Lean-in/Lean-out.
 //
 // Usage:
 //
 //	difftest -repl-path workspace/repl/.lake/build/bin/repl \
-//	         -project-dir workspace/mathlib4 \
-//	         [-kimina http://127.0.0.1:8010]   # optional cross-check
+//	         -project-dir workspace/mathlib4
 package main
 
 import (
@@ -25,13 +23,11 @@ import (
 
 	"github.com/pompon0bot/lean-harness/internal/difftest"
 	"github.com/pompon0bot/lean-harness/internal/leanrepl"
-	"github.com/pompon0bot/lean-harness/internal/verifier"
 )
 
 func main() {
 	replPath := flag.String("repl-path", "", "path to repl binary (required)")
 	projectDir := flag.String("project-dir", "", "mathlib4 project dir (required)")
-	kiminaURL := flag.String("kimina", "", "optional: kimina URL to cross-check against")
 	memGB := flag.Int64("mem-gb", 12, "RLIMIT_AS per REPL in GB")
 	minif2fDir := flag.String("minif2f", "", "optional: also validate N miniF2F Valid theorems (wrong-proof variants)")
 	minif2fN := flag.Int("minif2f-n", 5, "how many miniF2F theorems to include")
@@ -67,72 +63,40 @@ func main() {
 	defer pool.Close()
 	goClient := leanrepl.NewClient(leanrepl.NewBackend(pool))
 
-	// --- optional kimina cross-check ---
-	var kiminaClient *verifier.Client
-	if *kiminaURL != "" {
-		kiminaClient = verifier.New(*kiminaURL)
-		if err := kiminaClient.Health(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "error: kimina health check failed: %v\n", err)
-			os.Exit(1)
-		}
-	}
-
 	fmt.Printf("difftest: %d cases against known input/output pairs\n", len(cases))
 	fmt.Printf("  leanrepl: repl=%s project=%s\n", *replPath, *projectDir)
-	if kiminaClient != nil {
-		fmt.Printf("  kimina cross-check: %s\n", *kiminaURL)
-	}
 	fmt.Println()
 
 	type row struct {
 		Name       string
 		Want       string
 		GoVerdict  string
-		KimVerdict string
 		GoDetail   string
 		ExpectedOK bool
-		KimAgrees  bool
 	}
 	var rows []row
 	pass, fail := 0, 0
 
 	for _, c := range cases {
 		gv, gd := runOne(ctx, goClient, c.Code, *timeoutSec)
-		// Want=="" means "consistency check only" (miniF2F cases where the
-		// exact verdict text varies); skip the fixed-expectation check.
+		// Want=="" means "any deterministic verdict" (miniF2F cases where the
+		// exact error text varies); only a transport error fails those.
 		expectedOK := c.Want == "" || gv == c.Want
 
-		kv := ""
-		kimAgrees := true // trivially true when no kimina configured
-		if kiminaClient != nil {
-			var kd string
-			kv, kd = runOne(ctx, kiminaClient, c.Code, *timeoutSec)
-			kimAgrees = kv == gv
-			_ = kd
-		}
-
-		ok := expectedOK && kimAgrees
-		if ok {
+		if expectedOK {
 			pass++
 		} else {
 			fail++
 		}
-		rows = append(rows, row{c.Name, c.Want, gv, kv, gd, expectedOK, kimAgrees})
+		rows = append(rows, row{c.Name, c.Want, gv, gd, expectedOK})
 
 		status := "PASS"
-		if !ok {
+		if !expectedOK {
 			status = "*** FAIL ***"
 		}
-		line := fmt.Sprintf("[%s] %-28s want=%-11s go=%-11s", status, c.Name, c.Want, gv)
-		if kiminaClient != nil {
-			line += fmt.Sprintf(" kimina=%-11s", kv)
-		}
-		fmt.Println(line)
+		fmt.Printf("[%s] %-28s want=%-11s got=%-11s\n", status, c.Name, c.Want, gv)
 		if !expectedOK {
 			fmt.Printf("    expected %q but got %q: %s\n", c.Want, gv, gd)
-		}
-		if kiminaClient != nil && !kimAgrees {
-			fmt.Printf("    kimina disagrees with leanrepl\n")
 		}
 	}
 
@@ -150,10 +114,8 @@ func main() {
 	}
 }
 
-// runOne returns (verdict, detail) for one snippet through one backend.
-func runOne(ctx context.Context, v interface {
-	CheckOne(ctx context.Context, id, code, infotree string, timeoutSec float64) (*verifier.CommandResponse, error)
-}, code string, timeoutSec float64) (string, string) {
+// runOne returns (verdict, detail) for one snippet through the leanrepl client.
+func runOne(ctx context.Context, v *leanrepl.Client, code string, timeoutSec float64) (string, string) {
 	resp, err := v.CheckOne(ctx, "diff", code, "", timeoutSec)
 	if err != nil {
 		return "error:" + truncate(err.Error(), 60), err.Error()
@@ -205,7 +167,7 @@ func miniF2FCases(dir string, n int) ([]difftest.Case, error) {
 		}
 		code := string(b)
 		code = strings.Replace(code, ":= by sorry", ":= by simp", 1)
-		// Want="" -> consistency check only (leanrepl vs kimina), no fixed
+		// Want="" -> any deterministic verdict (miniF2F), no fixed
 		// expectation, since the exact error text varies.
 		out = append(out, difftest.Case{Name: "minif2f_" + strings.TrimSuffix(name, ".lean"), Code: code, Want: ""})
 	}

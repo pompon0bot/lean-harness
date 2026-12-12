@@ -8,7 +8,6 @@ import (
 	"github.com/pompon0bot/lean-harness/internal/agent"
 	"github.com/pompon0bot/lean-harness/internal/fakes"
 	"github.com/pompon0bot/lean-harness/internal/llm"
-	"github.com/pompon0bot/lean-harness/internal/verifier"
 )
 
 // TestLoopProvesWholeProof exercises the happy path: planner chooses
@@ -21,7 +20,6 @@ func TestLoopProvesWholeProof(t *testing.T) {
 		}
 		return fakes.FakeVerdict{Error: "tactic 'rfl' failed", Goals: "⊢ 2 + 2 = 5"}
 	})
-	defer fv.Close()
 
 	fl := fakes.NewFakeLLM()
 	defer fl.Close()
@@ -38,7 +36,7 @@ func TestLoopProvesWholeProof(t *testing.T) {
 		Executor:  llm.New(fl.URL(), "k", "executor-test"),
 		MaxTokens: 100,
 	}
-	loop := agent.New(verifier.New(fv.URL()), policy, agent.Config{
+	loop := agent.New(fv, policy, agent.Config{
 		MaxSteps: 5, BeamWidth: 2, StepTimeoutSec: 5, TheoremTimeout: 30 * time.Second,
 	})
 
@@ -63,7 +61,6 @@ func TestLoopGiveUp(t *testing.T) {
 	fv := fakes.NewFakeVerifier(func(code string) fakes.FakeVerdict {
 		return fakes.FakeVerdict{Error: "unknown tactic", Goals: "⊢ False"}
 	})
-	defer fv.Close()
 
 	fl := fakes.NewFakeLLM()
 	defer fl.Close()
@@ -73,7 +70,7 @@ func TestLoopGiveUp(t *testing.T) {
 		Planner:  llm.New(fl.URL(), "k", "planner-test"),
 		Executor: llm.New(fl.URL(), "k", "executor-test"),
 	}
-	loop := agent.New(verifier.New(fv.URL()), policy, agent.Config{
+	loop := agent.New(fv, policy, agent.Config{
 		MaxSteps: 3, TheoremTimeout: 10 * time.Second,
 	})
 
@@ -100,7 +97,6 @@ func TestLoopStepwise(t *testing.T) {
 			return fakes.FakeVerdict{Goals: "⊢ P n"}
 		}
 	})
-	defer fv.Close()
 
 	fl := fakes.NewFakeLLM()
 	defer fl.Close()
@@ -114,7 +110,7 @@ func TestLoopStepwise(t *testing.T) {
 		Planner:  llm.New(fl.URL(), "k", "planner-test"),
 		Executor: llm.New(fl.URL(), "k", "executor-test"),
 	}
-	loop := agent.New(verifier.New(fv.URL()), policy, agent.Config{
+	loop := agent.New(fv, policy, agent.Config{
 		MaxSteps: 5, TheoremTimeout: 10 * time.Second,
 	})
 
