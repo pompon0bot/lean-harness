@@ -254,6 +254,13 @@ func (r *Repl) sendRaw(ctx context.Context, c Command) (*Response, error) {
 }
 
 // sendWithDone writes payload, returning early if ctx is done.
+//
+// NOTE: the write itself is NOT cancellable — a pipe write can block until the
+// reader drains, and the REPL may legitimately take minutes to consume a
+// command (cold Mathlib import) before reading more. Aborting the write on
+// ctx.Done() would kill the REPL mid-command (the observed "write: context
+// deadline exceeded"). So we always wait for the write to complete; timeouts
+// are enforced on the READ side, where the REPL's actual processing shows up.
 func sendWithDone(ctx context.Context, w io.WriteCloser, payload []byte) error {
 	done := make(chan error, 1)
 	go func() {
@@ -264,7 +271,9 @@ func sendWithDone(ctx context.Context, w io.WriteCloser, payload []byte) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		return ctx.Err()
+		// Write is in progress and not abortable; wait for it rather than
+		// killing the REPL mid-command. The read phase enforces the timeout.
+		return <-done
 	}
 }
 
