@@ -10,8 +10,8 @@ import (
 	"github.com/pompon0bot/lean-harness/internal/llm"
 )
 
-// TestLoopProvesWholeProof exercises the happy path: planner chooses
-// whole_proof, executor supplies it, verifier confirms.
+// TestLoopProvesWholeProof exercises the happy path: planner requests a
+// whole proof, executor generates it, verifier confirms.
 func TestLoopProvesWholeProof(t *testing.T) {
 	fv := fakes.NewFakeVerifier(func(code string) fakes.FakeVerdict {
 		// prove when the script contains the magic tactic
@@ -23,11 +23,10 @@ func TestLoopProvesWholeProof(t *testing.T) {
 
 	fl := fakes.NewFakeLLM()
 	defer fl.Close()
-	// planner: first try whole_proof with rfl (will fail because executor
-	// is scripted separately); then give the tactic.
+	// planner requests a whole proof (no code); executor (Goedel-style)
+	// generates it; the fake verifier confirms once the proof is present.
 	fl.Script("planner-test",
-		`{"kind": "whole_proof", "code": "by rfl", "reason": "try direct"}`,
-		`{"kind": "tactic", "code": "rfl", "reason": "step"}`,
+		`{"kind": "whole_proof", "reason": "attempt direct proof"}`,
 	)
 	fl.Script("executor-test", "by rfl")
 
@@ -84,27 +83,31 @@ func TestLoopGiveUp(t *testing.T) {
 	t.Logf("gave up: %s", out.Error)
 }
 
-// TestLoopStepwise exercises multi-step tactic accumulation: the verifier
-// reports goal states (sorries) until the final tactic closes the goal.
-func TestLoopStepwise(t *testing.T) {
+// TestLoopWholeProofMultiAttempt exercises the trained self-correction flow:
+// the first whole-proof attempt fails with a Lean error, the loop feeds the
+// error back to the executor (Goedel correction format), and the second attempt
+// closes the goal. No per-tactic actions — the executor only ever produces
+// complete proofs.
+func TestLoopWholeProofMultiAttempt(t *testing.T) {
 	fv := fakes.NewFakeVerifier(func(code string) fakes.FakeVerdict {
 		switch {
-		case contains(code, "induction") && !contains(code, "simp"):
-			return fakes.FakeVerdict{Goals: "case zero ⊢ P 0\ncase succ ⊢ P (n+1)"}
-		case contains(code, "simp"):
+		case contains(code, "induction") && contains(code, "simp"):
 			return fakes.FakeVerdict{Proved: true}
+		case contains(code, "induction"):
+			return fakes.FakeVerdict{Error: "simp made no progress", Goals: "⊢ P (n+1)"}
 		default:
-			return fakes.FakeVerdict{Goals: "⊢ P n"}
+			return fakes.FakeVerdict{Error: "unknown identifier", Goals: "⊢ P n"}
 		}
 	})
 
 	fl := fakes.NewFakeLLM()
 	defer fl.Close()
+	// planner requests attempts; executor produces complete proofs each time.
 	fl.Script("planner-test",
-		`{"kind": "tactic", "code": "induction n", "reason": "induct"}`,
-		`{"kind": "tactic", "code": "simp", "reason": "close"}`,
+		`{"kind": "whole_proof", "reason": "first attempt"}`,
+		`{"kind": "whole_proof", "reason": "correct after error"}`,
 	)
-	fl.Script("executor-test", "induction n", "simp")
+	fl.Script("executor-test", "by induction n", "by induction n <;> simp")
 
 	policy := &agent.ModelPolicy{
 		Planner:  llm.New(fl.URL(), "k", "planner-test"),
@@ -123,7 +126,7 @@ func TestLoopStepwise(t *testing.T) {
 	if fl.CallCount("planner-test") < 2 {
 		t.Fatalf("expected >=2 planner calls, got %d", fl.CallCount("planner-test"))
 	}
-	t.Logf("stepwise proved in %d steps", out.Steps)
+	t.Logf("multi-attempt proved in %d steps", out.Steps)
 }
 
 func contains(s, sub string) bool {

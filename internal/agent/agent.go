@@ -23,10 +23,18 @@ import (
 )
 
 // Action is what the planner asks the executor to do next.
+//
+// The vocabulary is deliberately scoped to what the executor (Goedel-Prover-V2)
+// was TRAINED to do: whole-proof completion and error-driven self-correction.
+// There is no per-tactic action — Goedel was never trained on step-by-step
+// tactic selection, and feeding it such a request is out-of-distribution.
+// (An earlier design had a "tactic" kind; removed 2026-12-12 because it came
+// from a generic agent pattern, not from any prover's training.)
 type Action struct {
-	// Kind: "whole_proof" | "tactic" | "give_up"
+	// Kind: "whole_proof" | "give_up"
 	Kind string `json:"kind"`
-	// Code is the Lean for whole_proof, or the tactic for tactic.
+	// Code is an optional complete proof the planner proposes (used directly
+	// when present); normally empty and the executor generates the proof.
 	Code string `json:"code,omitempty"`
 	// Reason is the planner's rationale (logged, fed back as context).
 	Reason string `json:"reason,omitempty"`
@@ -65,8 +73,8 @@ type Theorem struct {
 type Policy interface {
 	// Plan asks the planner to choose the next action given the state.
 	Plan(ctx context.Context, th Theorem, st *State, history []string) (Action, error)
-	// Execute asks the executor to materialize the action as Lean. For
-	// whole_proof this generates the full proof; for tactic, the next tactic.
+	// Execute asks the executor to materialize the action as Lean: a complete
+	// proof (initial generation or self-correction), per the executor's training.
 	Execute(ctx context.Context, th Theorem, st *State, action Action) (string, error)
 	// Score optionally ranks candidate successor states (tier-2 policy).
 	// Return ok=false to skip scoring (pure planner-driven search).
@@ -209,6 +217,20 @@ func (l *Loop) Prove(ctx context.Context, th Theorem) Outcome {
 				entry.Goals = resp.ErrorText()
 				l.trace(th.ID, entry)
 				history = append(history, fmt.Sprintf("step %d failed: %s", step, resp.ErrorText()))
+				// Keep the failed attempt as a live state so the executor's
+				// trained self-correction path (GoedelCorrectionPrompt) can
+				// revise it. Without this, an errored attempt would end the
+				// search ("no successor states") and Goedel could never correct.
+				successors = append(successors, &State{
+					ID:                 len(successors) + 1,
+					Script:             script,
+					LastResult:         resp,
+					Goals:              resp.Goals(),
+					Depth:              st.Depth + 1,
+					StatementWithSorry: st.StatementWithSorry,
+					LastOutput:         lean,
+					CorrectionRound:    st.CorrectionRound + 1,
+				})
 			default:
 				entry.Verdict = "goals"
 				entry.Goals = resp.Goals()
@@ -282,14 +304,13 @@ type ModelPolicy struct {
 	MaxTokens int
 }
 
-const plannerSystemPrompt = `You are a Lean 4 theorem-proving planner. You are given a theorem and the current proof state. Choose the next action by responding with ONLY a JSON object:
-{"kind": "whole_proof"|"tactic"|"give_up", "code": "<lean code>", "reason": "<why>"}
-- "whole_proof": code is a complete proof term/tactic block that should close the goal (best for simple goals).
-- "tactic": code is the next single tactic to apply (best when the goal needs step-by-step construction).
+const plannerSystemPrompt = `You are a Lean 4 theorem-proving strategist. You are given a theorem and the current proof state. A separate prover model generates complete proofs; your job is to decide what to do next, NOT to write tactics. Choose one action by responding with ONLY a JSON object:
+{"kind": "whole_proof"|"give_up", "code": "<optional complete proof>", "reason": "<why>"}
+- "whole_proof": request a complete proof attempt for this theorem. Leave "code" empty to have the prover generate it, or supply a complete proof you are confident closes the goal.
 - "give_up": no code; use when the goal is intractable within budget.
-The proof state shows the current goals. Build on them. Respond with JSON only.`
+The proof state shows the current goals and any errors from prior attempts. Respond with JSON only.`
 
-const executorSystemPrompt = `You are a Lean 4 proof executor. Given a theorem, the proof so far, and the planner's chosen action, produce the Lean 4 code for the action. For "whole_proof" produce a complete tactic proof; for "tactic" produce exactly one tactic line. Output ONLY the Lean code, no markdown, no explanation.`
+const executorSystemPrompt = `You are a Lean 4 proof executor. Given a theorem, produce a complete Lean 4 tactic proof. Output ONLY the Lean code, no markdown, no explanation.`
 
 // GoedelExecutor renders prompts in the EXACT format Goedel-Prover-V2 was
 // trained on (verified against Goedel-LM/Goedel-Prover-V2 src/utils.py +
@@ -396,7 +417,10 @@ func (p *ModelPolicy) Plan(ctx context.Context, th Theorem, st *State, history [
 //     feedback turn appended to the prior attempt (their trained format).
 //   - whole_proof without code: Goedel initial-generation prompt (statement in
 //     its ":= by sorry" training form), proof extracted from the ```lean4 fence.
-//   - tactic / generic: fallback template for non-Goedel executors.
+//
+// The generic fallback at the end exists only for a hypothetical non-Goedel
+// executor plugged into Policy.Execute; with the trained Goedel paths above it
+// is unreachable in the default configuration.
 func (p *ModelPolicy) Execute(ctx context.Context, th Theorem, st *State, action Action) (string, error) {
 	if action.Kind == "whole_proof" && strings.TrimSpace(action.Code) != "" {
 		return action.Code, nil
@@ -427,7 +451,9 @@ func (p *ModelPolicy) Execute(ctx context.Context, th Theorem, st *State, action
 		return ExtractGoedelProof(out), nil
 	}
 
-	// Generic fallback (tactic actions, non-Goedel executors).
+	// Generic fallback: only reachable for a non-Goedel executor (the trained
+	// Goedel paths above handle whole_proof and give_up states). Kept so Policy
+	// stays implementable by other executors.
 	var sb strings.Builder
 	sb.WriteString("Theorem:\n")
 	sb.WriteString(th.Statement)
@@ -496,13 +522,13 @@ func parseAction(raw string) (Action, error) {
 		return Action{}, fmt.Errorf("planner JSON invalid: %w (%q)", err, truncate(s[start:end+1], 200))
 	}
 	switch a.Kind {
-	case "whole_proof", "tactic", "give_up":
+	case "whole_proof", "give_up":
 	default:
-		return Action{}, fmt.Errorf("unknown action kind %q", a.Kind)
+		return Action{}, fmt.Errorf("unknown action kind %q (valid: whole_proof, give_up)", a.Kind)
 	}
-	if a.Kind != "give_up" && strings.TrimSpace(a.Code) == "" {
-		return Action{}, fmt.Errorf("action %q has empty code", a.Kind)
-	}
+	// whole_proof with empty Code is valid and expected: it means "request a
+	// proof from the executor" (Goedel generates it). Code is only populated
+	// when the planner itself proposes a complete proof.
 	return a, nil
 }
 
