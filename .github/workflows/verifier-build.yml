@@ -72,8 +72,12 @@ jobs:
             echo "attempt $i: HTTP $code, retrying in 10s"
             sleep 10
           done
-          echo "--- container logs (tail):"
-          docker logs --tail 40 verifier-test || true
+          echo "--- container logs (full):"
+          docker logs verifier-test 2>&1 | tail -120 || true
+          echo "--- direct REPL probe (what does 'lake env repl' actually emit?):"
+          docker exec verifier-test bash -c 'cd /mathlib4 && echo "" | timeout 60 lake env /repl/.lake/build/bin/repl 2>&1 | head -20' || echo "probe failed"
+          echo "--- lake version + repl binary check:"
+          docker exec verifier-test bash -c 'lake --version; ls -la /repl/.lake/build/bin/repl; ls /mathlib4/.lake/packages/ | head' || true
           echo "--- response:"
           cat /tmp/smoke.json 2>/dev/null || true
           grep -q '"env"' /tmp/smoke.json || { echo "smoke test failed" >&2; exit 1; }
