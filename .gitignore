@@ -1,0 +1,10 @@
+# bazel
+/bazel-*
+# build artifacts
+*.tar
+manifest.json
+# local workspace (lean toolchain, mathlib, kimina checkout — too large for git)
+workspace/
+# editor/os
+.DS_Store
+*.swp

@@ -1,0 +1,81 @@
+# VERSIONS — pinned artifacts for the Lean proof-search harness
+# Every component pinned by commit SHA / exact version. Recorded 2026-12-12.
+# Rebuild procedure: see workspace/kimina-lean-server (run server directly;
+# docker is NOT usable in this container — no capabilities for namespaces/mounts).
+
+## Lean toolchain
+lean:            leanprover/lean4:v4.26.0  (elan-managed, commit d8204c9fd894f91bbb2cdfec5912ec8196fd8562)
+elan:            installed via official elan-init.sh (master at install time)
+
+## Verifier stack (workspace/)
+kimina-lean-server:  https://github.com/project-numina/kimina-lean-server
+                     commit fb2393de3461db35eda4c714e3fd21187e92ec90 (main, Jan 2026)
+                     python deps: locked via repo requirements.txt (uv export), python 3.13 venv
+repl (ENGINE):       https://github.com/leanprover-community/repl   [UPSTREAM — not the FrederickPu fork]
+                     tag v4.26.0, commit a9a6f5bac483d65d08f6226e0ed653f03c479fb7
+                     built with `lake build` -> .lake/build/bin/repl
+mathlib4:            https://github.com/leanprover-community/mathlib4
+                     tag v4.26.0, commit 2df2f0150c275ad53cb3c90f7c98ec15a56a1a67
+                     oleans via `lake exe cache get` (7727 files, ~6.4GB workspace)
+
+## Experiment result: upstream repl vs FrederickPu fork
+- Upstream repl v4.26.0 WORKS with kimina-lean-server @ fb2393d. Fork NOT needed.
+- Gotchas found (config, not code):
+  1. Server spawns `lake` from PATH -> elan bin must be on server's PATH.
+  2. RLIMIT_AS per REPL: default 8G too low for Mathlib warm-up -> set
+     LEAN_SERVER_MAX_REPL_MEM=12G (box has 125G RAM).
+  3. Port 8000 occupied on this box -> server on 8010.
+  4. `prisma generate` must run with .venv/bin on PATH.
+
+## Tooling
+go:                1.27.5 linux/amd64, /usr/local/go (official tarball, sha256 verified)
+bazel:             bazelisk v1.31.0 (/usr/local/bin/bazelisk, symlink bazel), sha256-verified;
+                   auto-downloads bazel 9.3.3 (signature-verified by bazelisk)
+rules_go:          0.59.0 (BCR)
+rules_oci:         2.3.5 (BCR) — builds OCI images hermetically, NO daemon/mounts needed
+tar.bzl:           0.7.0 (BCR) — layer packaging
+gcr.io/distroless/static:latest — base image (pulled by rules_oci oci.pull; pin digest when stabilizing)
+github token:      ~/.config/secrets/gh_token (account pompon0bot) — never log the value
+
+## Container building (works in this sandbox — verified 2026-12-12)
+Docker/podman/buildah/containerd CANNOT run here (seccomp blocks mount/unshare/chroot;
+verified via ctypes: all EPERM). But Bazel + rules_oci builds OCI images fine:
+  bazel build //cmd/harness:harness_image   -> OCI layout (index.json + blobs)
+  bazel build //cmd/harness:harness_tarball -> load.sh + tarball.spec (docker-load format)
+  then stage spec entries + tar -> docker-load tarball (harness-image-docker.tar)
+Note: rules_oci 2.3.5 exports oci_load (not oci_tarball); tar layer via @tar.bzl tar rule
+with explicit mtree spec for path control (use content=$(location :target) for correct paths).
+oci_load's load.sh only GENERATES the spec; the final tar must be assembled by the consumer.
+
+## Static-linking enforcement (policy: nothing dynamically linked)
+Bazel genrule `//cmd/harness:static_gate` fails the build if the binary has an
+ELF interpreter (PT_INTERP), NEEDED/Shared-library dynamic deps, or isn't reported
+"statically linked" by file(1). Verified BOTH directions 2026-12-12:
+  - static Go binary -> PASS
+  - dynamic C binary -> correctly FAILS (ELF interpreter detected)
+Rationale: a static binary cannot dlopen — build-time staticness is a stronger
+guarantee than any runtime .so monitor. proot execution of a gated static binary
+is therefore a high-confidence artifact-correctness signal (no host-lib leakage
+false-positives possible).
+Note: Bazel 9 has no native sh_test; used genrule gate instead.
+
+## Running containers in this sandbox: proot (verified 2026-12-12)
+proot (apt) fakes chroot/pivot via ptrace — works where namespaces/mounts are blocked.
+Pipeline: docker-load tarball -> extract layers to rootfs dir -> `proot -r <rootfs> -w / <entrypoint>`
+Verified: harness image ran under proot, exit 0. Caveats: proot is userspace emulation
+(~2-5x slower syscalls, no real isolation — fine for testing, NOT for untrusted code);
+no network namespace (uses host network); extract layers preserving modes + handling
+absolute symlinks/whiteouts manually (python tarfile, skip .wh.* files).
+
+## Server runtime config (workspace/kimina-lean-server/.env)
+LEAN_SERVER_HOST=127.0.0.1
+LEAN_SERVER_PORT=8010
+LEAN_SERVER_REPL_PATH=/home/user/lean-harness/workspace/repl/.lake/build/bin/repl
+LEAN_SERVER_PROJECT_DIR=/home/user/lean-harness/workspace/mathlib4
+LEAN_SERVER_MAX_REPLS=8
+LEAN_SERVER_MAX_REPL_MEM=12G
+start script: /tmp/start-kimina.sh (recreate if lost: see above)
+
+## Smoke test (passed 2026-12-12)
+POST /api/check with 4 snippets (good decide / bad decide / norm_num / induction theorem):
+all classified correctly (errors + warnings surfaced), 3s total incl. warm REPL.
