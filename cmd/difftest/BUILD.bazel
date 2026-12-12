@@ -5,6 +5,7 @@ go_binary(
     srcs = ["main.go"],
     static = "on",
     deps = [
+        "//internal/difftest",
         "//internal/leanrepl",
         "//internal/verifier",
     ],

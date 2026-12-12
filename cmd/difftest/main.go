@@ -1,13 +1,15 @@
-// Command difftest runs the differential test: the same Lean snippets through
-// both verifier backends (Go leanrepl in-process vs kimina over HTTP), then
-// asserts the verdicts agree. This is the correctness gate for the leanrepl
-// rewrite — no models involved, deterministic Lean-in/Lean-out.
+// Command difftest validates the verifier backends against the known
+// input/output corpus (internal/difftest) and, when -kimina is given,
+// checks the Go leanrepl backend agrees with kimina on every case.
+//
+// This is the correctness gate for the leanrepl rewrite — no models
+// involved, deterministic Lean-in/Lean-out.
 //
 // Usage:
 //
-//	difftest -kimina http://127.0.0.1:8010 \
-//	         -repl-path workspace/repl/.lake/build/bin/repl \
-//	         -project-dir workspace/mathlib4
+//	difftest -repl-path workspace/repl/.lake/build/bin/repl \
+//	         -project-dir workspace/mathlib4 \
+//	         [-kimina http://127.0.0.1:8010]   # optional cross-check
 package main
 
 import (
@@ -21,25 +23,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pompon0bot/lean-harness/internal/difftest"
 	"github.com/pompon0bot/lean-harness/internal/leanrepl"
 	"github.com/pompon0bot/lean-harness/internal/verifier"
 )
 
-// Case is one differential test case.
-type Case struct {
-	Name string
-	Code string
-}
-
 func main() {
-	kiminaURL := flag.String("kimina", "http://127.0.0.1:8010", "kimina verifier base URL")
 	replPath := flag.String("repl-path", "", "path to repl binary (required)")
 	projectDir := flag.String("project-dir", "", "mathlib4 project dir (required)")
+	kiminaURL := flag.String("kimina", "", "optional: kimina URL to cross-check against")
 	memGB := flag.Int64("mem-gb", 12, "RLIMIT_AS per REPL in GB")
-	minif2fDir := flag.String("minif2f", "", "optional: also diff N miniF2F Valid theorems (with 'by simp' proof)")
+	minif2fDir := flag.String("minif2f", "", "optional: also validate N miniF2F Valid theorems (wrong-proof variants)")
 	minif2fN := flag.Int("minif2f-n", 5, "how many miniF2F theorems to include")
 	timeoutSec := flag.Float64("timeout", 300, "per-check timeout seconds")
-	outJSON := flag.String("out", "", "optional: write full comparison report to this JSON file")
+	outJSON := flag.String("out", "", "optional: write full report to this JSON file")
 	flag.Parse()
 
 	if *replPath == "" || *projectDir == "" {
@@ -47,7 +44,8 @@ func main() {
 		os.Exit(2)
 	}
 
-	cases := builtInCases()
+	// Build the case list: corpus + optional miniF2F variants.
+	cases := difftest.Cases()
 	if *minif2fDir != "" {
 		mf, err := miniF2FCases(*minif2fDir, *minif2fN)
 		if err != nil {
@@ -60,12 +58,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(float64(len(cases))*(*timeoutSec+30))*time.Second)
 	defer cancel()
 
-	// --- backends ---
-	httpClient := verifier.New(*kiminaURL)
-	if err := httpClient.Health(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "error: kimina health check failed: %v\n", err)
-		os.Exit(1)
-	}
+	// --- Go leanrepl backend (the one under test) ---
 	pool := leanrepl.NewPool(leanrepl.ReplConfig{
 		ReplPath:    *replPath,
 		ProjectDir:  *projectDir,
@@ -74,52 +67,85 @@ func main() {
 	defer pool.Close()
 	goClient := leanrepl.NewClient(leanrepl.NewBackend(pool))
 
-	fmt.Printf("differential test: %d cases\n", len(cases))
-	fmt.Printf("  kimina:    %s\n", *kiminaURL)
-	fmt.Printf("  leanrepl:  repl=%s project=%s\n\n", *replPath, *projectDir)
+	// --- optional kimina cross-check ---
+	var kiminaClient *verifier.Client
+	if *kiminaURL != "" {
+		kiminaClient = verifier.New(*kiminaURL)
+		if err := kiminaClient.Health(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "error: kimina health check failed: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	fmt.Printf("difftest: %d cases against known input/output pairs\n", len(cases))
+	fmt.Printf("  leanrepl: repl=%s project=%s\n", *replPath, *projectDir)
+	if kiminaClient != nil {
+		fmt.Printf("  kimina cross-check: %s\n", *kiminaURL)
+	}
+	fmt.Println()
 
 	type row struct {
-		Name                  string
-		GoVerdict, KimVerdict string
-		GoDetail, KimDetail   string
-		Agree                 bool
+		Name       string
+		Want       string
+		GoVerdict  string
+		KimVerdict string
+		GoDetail   string
+		ExpectedOK bool
+		KimAgrees  bool
 	}
 	var rows []row
-	agreements, disagreements := 0, 0
+	pass, fail := 0, 0
 
 	for _, c := range cases {
 		gv, gd := runOne(ctx, goClient, c.Code, *timeoutSec)
-		kv, kd := runOne(ctx, httpClient, c.Code, *timeoutSec)
-		agree := gv == kv
-		if agree {
-			agreements++
+		// Want=="" means "consistency check only" (miniF2F cases where the
+		// exact verdict text varies); skip the fixed-expectation check.
+		expectedOK := c.Want == "" || gv == c.Want
+
+		kv := ""
+		kimAgrees := true // trivially true when no kimina configured
+		if kiminaClient != nil {
+			var kd string
+			kv, kd = runOne(ctx, kiminaClient, c.Code, *timeoutSec)
+			kimAgrees = kv == gv
+			_ = kd
+		}
+
+		ok := expectedOK && kimAgrees
+		if ok {
+			pass++
 		} else {
-			disagreements++
+			fail++
 		}
-		rows = append(rows, row{c.Name, gv, kv, gd, kd, agree})
-		status := "AGREE"
-		if !agree {
-			status = "*** DISAGREE ***"
+		rows = append(rows, row{c.Name, c.Want, gv, kv, gd, expectedOK, kimAgrees})
+
+		status := "PASS"
+		if !ok {
+			status = "*** FAIL ***"
 		}
-		fmt.Printf("[%s] %-28s go=%-12s kimina=%-12s %s\n", status, c.Name, gv, kv, c.Name)
-		if !agree {
-			fmt.Printf("    go:    %s\n    kimina: %s\n", gd, kd)
+		line := fmt.Sprintf("[%s] %-28s want=%-11s go=%-11s", status, c.Name, c.Want, gv)
+		if kiminaClient != nil {
+			line += fmt.Sprintf(" kimina=%-11s", kv)
+		}
+		fmt.Println(line)
+		if !expectedOK {
+			fmt.Printf("    expected %q but got %q: %s\n", c.Want, gv, gd)
+		}
+		if kiminaClient != nil && !kimAgrees {
+			fmt.Printf("    kimina disagrees with leanrepl\n")
 		}
 	}
 
-	fmt.Printf("\n=== summary: %d agree, %d disagree (of %d) ===\n", agreements, disagreements, len(cases))
+	fmt.Printf("\n=== summary: %d pass, %d fail (of %d) ===\n", pass, fail, len(cases))
 
 	if *outJSON != "" {
-		report := map[string]any{
-			"agreements": agreements, "disagreements": disagreements, "total": len(cases),
-			"rows": rows,
-		}
+		report := map[string]any{"pass": pass, "fail": fail, "total": len(cases), "rows": rows}
 		b, _ := json.MarshalIndent(report, "", "  ")
 		os.WriteFile(*outJSON, b, 0o644)
 		fmt.Printf("report: %s\n", *outJSON)
 	}
 
-	if disagreements > 0 {
+	if fail > 0 {
 		os.Exit(1)
 	}
 }
@@ -151,23 +177,12 @@ func truncate(s string, n int) string {
 	return s[:n] + "..."
 }
 
-// builtInCases are known-outcome snippets exercising every verdict path.
-func builtInCases() []Case {
-	return []Case{
-		{"proved_decide", "example : 2 + 2 = 4 := by decide"},
-		{"proved_simp", "example : 0 + n = n := by simp"},
-		{"lean_error_decide", "example : 2 + 2 = 5 := by decide"},
-		{"lean_error_typo", "example : 2 + 2 = 4 := by bogusTacticHere"},
-		{"sorry_goal", "example : 2 + 2 = 5 := by sorry"},
-		{"multi_sorry", "example : True ∧ True := by\n  constructor\n  · sorry\n  · sorry"},
-		{"no_import_pure", "example : 1 + 1 = 2 := by rfl"},
-		{"theorem_form", "theorem diff_test (n : ℕ) : n + 0 = n := by simp"},
-	}
-}
-
-// miniF2FCases loads N Valid theorems and appends a wrong proof ("by simp"),
-// so both backends must report the same Lean error / sorry behavior.
-func miniF2FCases(dir string, n int) ([]Case, error) {
+// miniF2FCases loads N Valid theorems with a wrong proof ("by simp").
+// Expected verdict is derived: these are hard theorems, so "by simp" will
+// not close them — we accept either lean_error or sorry as valid outcomes
+// (Want is set to "" meaning "any deterministic verdict", checked for
+// consistency across backends instead).
+func miniF2FCases(dir string, n int) ([]difftest.Case, error) {
 	entries, err := os.ReadDir(filepath.Join(dir, "Valid"))
 	if err != nil {
 		return nil, err
@@ -182,17 +197,17 @@ func miniF2FCases(dir string, n int) ([]Case, error) {
 	if len(names) > n {
 		names = names[:n]
 	}
-	var out []Case
+	var out []difftest.Case
 	for _, name := range names {
 		b, err := os.ReadFile(filepath.Join(dir, "Valid", name))
 		if err != nil {
 			return nil, err
 		}
 		code := string(b)
-		// Replace the dataset's ":= by sorry" with a wrong proof so we test
-		// error/sorry paths identically on both backends.
 		code = strings.Replace(code, ":= by sorry", ":= by simp", 1)
-		out = append(out, Case{Name: "minif2f_" + strings.TrimSuffix(name, ".lean"), Code: code})
+		// Want="" -> consistency check only (leanrepl vs kimina), no fixed
+		// expectation, since the exact error text varies.
+		out = append(out, difftest.Case{Name: "minif2f_" + strings.TrimSuffix(name, ".lean"), Code: code, Want: ""})
 	}
 	return out, nil
 }

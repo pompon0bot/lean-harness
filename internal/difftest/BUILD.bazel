@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "difftest",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    importpath = "github.com/pompon0bot/lean-harness/internal/difftest",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "difftest_test",
+    srcs = glob(["*_test.go"]),
+    embed = [":difftest"],
+)
