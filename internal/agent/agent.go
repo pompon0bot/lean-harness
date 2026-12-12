@@ -130,7 +130,9 @@ func (l *Loop) Prove(ctx context.Context, th Theorem) Outcome {
 	ctx, cancel := context.WithTimeout(ctx, l.Config.TheoremTimeout)
 	defer cancel()
 
-	root := &State{ID: 1, Goals: th.Statement}
+	// The root state's script starts with the theorem statement itself, so
+	// the code sent to the verifier is "import ...\ntheorem ... :=\n<proof>".
+	root := &State{ID: 1, Script: []string{th.Statement}, Goals: th.Statement}
 	live := []*State{root}
 	outcome := Outcome{TheoremID: th.ID}
 	var history []string
@@ -313,8 +315,13 @@ func (p *ModelPolicy) Plan(ctx context.Context, th Theorem, st *State, history [
 	return parseAction(raw)
 }
 
-// Execute asks the executor to materialize the action.
+// Execute materializes the action as Lean. For "whole_proof" the planner's
+// code IS the proposed proof, so we use it directly (no second round-trip).
+// For "tactic" the executor (Goedel) produces the concrete tactic line.
 func (p *ModelPolicy) Execute(ctx context.Context, th Theorem, st *State, action Action) (string, error) {
+	if action.Kind == "whole_proof" && strings.TrimSpace(action.Code) != "" {
+		return action.Code, nil
+	}
 	var sb strings.Builder
 	sb.WriteString("Theorem:\n")
 	sb.WriteString(th.Statement)

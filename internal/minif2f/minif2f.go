@@ -99,9 +99,22 @@ func parseFile(path string) ([]Theorem, error) {
 		if len(statements) > 1 {
 			id = fmt.Sprintf("%s#%d", id, i)
 		}
-		out = append(out, Theorem{ID: id, File: path, Statement: stmt, Header: header})
+		out = append(out, Theorem{ID: id, File: path, Statement: stripProof(stmt), Header: header})
 	}
 	return out, nil
+}
+
+// proofDelimRe matches the ":= by sorry" / ":= sorry" / ":= by <tactic>"
+// that starts a proof body. The dataset ships ":= by sorry"; the harness needs
+// the bare theorem signature so the model supplies the proof and the verifier
+// tests it. We keep the ":=" so the proof attaches correctly (Lean requires
+// "theorem ... := <proof>", not "theorem ... : <proof>").
+var proofDelimRe = regexp.MustCompile(`(?s)\s*:=\s*(by\s+)?sorry\s*$`)
+
+// stripProof removes the proof body (and any trailing sorry) from a theorem
+// statement, leaving "theorem name ... :=".
+func stripProof(stmt string) string {
+	return strings.TrimRight(proofDelimRe.ReplaceAllString(stmt, " :="), " \n")
 }
 
 func dedup(in []string) []string {
