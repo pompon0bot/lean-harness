@@ -55,6 +55,7 @@ jobs:
       - name: Smoke-test the pushed image
         run: |
           docker run -d --name verifier-test -p 8010:8000 \
+            -e LEAN_SERVER_LOG_LEVEL=DEBUG \
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
           # wait for /health (server up)
           for i in $(seq 1 60); do
@@ -73,7 +74,7 @@ jobs:
             sleep 10
           done
           echo "--- container logs (full):"
-          docker logs verifier-test 2>&1 | tail -120 || true
+          docker logs verifier-test 2>&1 | grep -iE "Raw response|JSON decode|Stderr|header|error|Exception|repl" | tail -60 || true
           echo "--- direct REPL probe (what does 'lake env repl' actually emit?):"
           docker exec verifier-test bash -c 'cd /mathlib4 && echo "" | timeout 60 lake env /repl/.lake/build/bin/repl 2>&1 | head -20' || echo "probe failed"
           echo "--- lake version + repl binary check:"
