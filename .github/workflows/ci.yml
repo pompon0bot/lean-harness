@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/harness
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Mount Bazel cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel
+          key: bazel-${{ runner.os }}-${{ hashFiles('MODULE.bazel.lock', 'go.mod') }}
+          restore-keys: bazel-${{ runner.os }}-
+
+      - name: Bazel build (harness image + static gate)
+        run: |
+          bazel build //cmd/harness:harness_tarball //cmd/harness:static_gate
+          cat bazel-bin/cmd/harness/static_gate.pass
+
+      - name: Compose schema validation (no daemon needed)
+        run: |
+          docker compose -f compose.yaml config --quiet && echo "compose schema OK"
+
+      - name: Log in to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push harness image to ghcr.io
+        if: github.event_name != 'pull_request'
+        run: |
+          # rules_oci produced an mtree spec; assemble the docker-load tar, then load+tag+push
+          bash deploy/assemble-docker-tarball.sh \
+            bazel-bin/cmd/harness/harness_tarball/tarball.spec \
+            harness-image.tar
+          docker load --input harness-image.tar
+          docker tag lean-harness:dev ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          docker tag lean-harness:dev ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          docker push --all-tags ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
