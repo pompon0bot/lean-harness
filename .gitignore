@@ -8,3 +8,5 @@ workspace/
 # editor/os
 .DS_Store
 *.swp
+__pycache__/
+*.pyc
