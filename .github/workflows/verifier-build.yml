@@ -56,14 +56,26 @@ jobs:
         run: |
           docker run -d --name verifier-test -p 8010:8000 \
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          # wait for /health (server up)
           for i in $(seq 1 60); do
             curl -fsS http://localhost:8010/health >/dev/null 2>&1 && break
             sleep 5
           done
-          curl -fsS --request POST --url http://localhost:8010/api/check \
-            --header 'Content-Type: application/json' \
-            --data '{"snippets":[{"id":"smoke","code":"import Mathlib\nexample : 2 + 2 = 4 := by decide"}]}' \
-            | tee /tmp/smoke.json
+          # wait for the REPL to be ready: retry the check until it stops 5xx
+          # (first call may 500 while the REPL imports Mathlib)
+          for i in $(seq 1 36); do
+            code=$(curl -s -o /tmp/smoke.json -w '%{http_code}' \
+              --request POST --url http://localhost:8010/api/check \
+              --header 'Content-Type: application/json' \
+              --data '{"snippets":[{"id":"smoke","code":"import Mathlib\nexample : 2 + 2 = 4 := by decide"}]}' || true)
+            if [ "$code" = "200" ]; then break; fi
+            echo "attempt $i: HTTP $code, retrying in 10s"
+            sleep 10
+          done
+          echo "--- container logs (tail):"
+          docker logs --tail 40 verifier-test || true
+          echo "--- response:"
+          cat /tmp/smoke.json 2>/dev/null || true
           grep -q '"env"' /tmp/smoke.json || { echo "smoke test failed" >&2; exit 1; }
           echo "SMOKE TEST PASSED"
           docker rm -f verifier-test
