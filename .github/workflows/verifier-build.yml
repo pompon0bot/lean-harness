@@ -1,0 +1,69 @@
+name: verifier-build
+
+# Rebuilds the kimina-lean-server verifier image with UPSTREAM repl
+# (leanprover-community/repl @ v4.26.0) instead of their default fork.
+# Heavy build (~15-30 min: repl + mathlib cache). MANUAL ONLY + when the
+# pinned inputs change — never on every push (quota).
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Why are we rebuilding?"
+        required: true
+        default: "manual"
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/verifier
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build + push verifier image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/verifier
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          build-args: |
+            LEAN_SERVER_LEAN_VERSION=v4.26.0
+            REPL_REPO_URL=https://github.com/leanprover-community/repl.git
+            REPL_BRANCH=v4.26.0
+            MATHLIB_BRANCH=v4.26.0
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test the pushed image
+        run: |
+          docker run -d --name verifier-test -p 8010:8000 \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          for i in $(seq 1 60); do
+            curl -fsS http://localhost:8010/health >/dev/null 2>&1 && break
+            sleep 5
+          done
+          curl -fsS --request POST --url http://localhost:8010/api/check \
+            --header 'Content-Type: application/json' \
+            --data '{"snippets":[{"id":"smoke","code":"import Mathlib\nexample : 2 + 2 = 4 := by decide"}]}' \
+            | tee /tmp/smoke.json
+          grep -q '"env"' /tmp/smoke.json || { echo "smoke test failed" >&2; exit 1; }
+          echo "SMOKE TEST PASSED"
+          docker rm -f verifier-test

@@ -7,15 +7,17 @@
 #   docker compose run --rm harness ...    # one-off harness command
 #
 # Images:
-#   verifier: kimina-lean-server (pinned; built from source per VERSIONS or
-#             pulled — see deploy/README)
+#   verifier: ghcr.io/pompon0bot/lean-harness/verifier — OUR rebuild of
+#             kimina-lean-server with upstream repl (deploy/verifier/ +
+#             verifier-build.yml, manual trigger). Fallback:
+#             projectnumina/kimina-lean-server:2.0.0 (stale, fork-based).
 #   harness:  ghcr.io/pompon0bot/lean-harness/harness (built by CI, pushed)
 
 name: lean-harness
 
 services:
   verifier:
-    image: ${KIMINA_IMAGE:-projectnumina/kimina-lean-server:2.0.0}
+    image: ${KIMINA_IMAGE:-ghcr.io/pompon0bot/lean-harness/verifier:latest}
     ports:
       - "127.0.0.1:8010:8000"
     environment:
