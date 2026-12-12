@@ -1,15 +1,23 @@
-load("@rules_go//go:def.bzl", "go_binary")
+load("@rules_go//go:def.bzl", "go_binary", "go_test")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 load("@tar.bzl", "tar")
 
 go_binary(
     name = "harness",
     srcs = ["main.go"],
+    # Force static linking: our policy is "nothing dynamically linked".
+    # static = CGO_ENABLED=0 + no libc; net/crypto use pure-Go resolvers.
+    static = "on",
+    deps = [
+        "//internal/agent",
+        "//internal/fakes",
+        "//internal/llm",
+        "//internal/minif2f",
+        "//internal/verifier",
+    ],
 )
 
 # GATE: fail the build if the binary is not statically linked.
-# A static binary cannot dlopen — this is the definitive enforcement of
-# the "nothing dynamically linked" policy.
 genrule(
     name = "static_gate",
     srcs = [":harness"],
@@ -28,12 +36,6 @@ genrule(
         fi
         echo "PASS: $$BIN is statically linked" > $@
     """,
-)
-
-# Make the image depend on the gate passing.
-filegroup(
-    name = "harness_gated",
-    srcs = [":harness", ":static_gate"],
 )
 
 # layer placing the binary at /harness in the image

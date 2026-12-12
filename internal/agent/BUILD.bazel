@@ -1,0 +1,23 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "agent",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    importpath = "github.com/pompon0bot/lean-harness/internal/agent",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//internal/llm",
+        "//internal/verifier",
+    ],
+)
+
+go_test(
+    name = "agent_test",
+    srcs = glob(["*_test.go"]),
+    deps = [
+        ":agent",
+        "//internal/fakes",
+        "//internal/llm",
+        "//internal/verifier",
+    ],
+)

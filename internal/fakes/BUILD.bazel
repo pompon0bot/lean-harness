@@ -1,0 +1,8 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "fakes",
+    srcs = glob(["*.go"], exclude = ["*_test.go"]),
+    importpath = "github.com/pompon0bot/lean-harness/internal/fakes",
+    visibility = ["//visibility:public"],
+)
